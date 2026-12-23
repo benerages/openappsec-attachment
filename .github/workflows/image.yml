@@ -2,8 +2,8 @@ name: Image
 
 # Pull requests and main: build and test, with the newest stable nginx.
 # A tag v<number>, such as v1, also publishes the image.
-# Every six hours: if the official nginx image has changed (new nginx, or updates of Alpine), build the newest
-# tag again, test and publish. If the module does not work with a new nginx, the run fails and nothing is published.
+# Every six hours: if the official nginx image has changed (new nginx, or updates of Alpine), or the newest tag is not
+# published, build the newest tag again, test and publish. If the module does not work with a new nginx, the run fails and nothing is published.
 on:
   pull_request:
   push:
@@ -17,7 +17,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: image-${{ github.ref }}
+  group: image-${{ github.event_name }}-${{ github.ref }}
+
+defaults:
+  run:
+    shell: bash  # with pipefail, which the default does not have
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/openappsec-nginx
@@ -58,12 +62,14 @@ jobs:
             if [ -n "$ref" ]; then
               echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
               official=$(docker buildx imagetools inspect "$BASE" --format '{{.Manifest.Digest}}')
+              wanted="$ref $official"
               ours=none
               if docker pull -q "$IMAGE:latest"; then
-                ours=$(docker image inspect "$IMAGE:latest" --format '{{index .Config.Labels "org.opencontainers.image.base.digest"}}')
+                ours=$(docker image inspect "$IMAGE:latest" --format \
+                  '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.base.digest"}}')
               fi
-              echo "official $official, ours built from $ours"
-              if [ "$official" != "$ours" ]; then build=true publish=true; fi
+              echo "wanted: $wanted, published: $ours"
+              if [ "$wanted" != "$ours" ]; then build=true publish=true; fi
             fi
           fi
           { echo "ref=$ref"; echo "build=$build"; echo "publish=$publish"; } | tee -a "$GITHUB_OUTPUT"
@@ -81,13 +87,23 @@ jobs:
       # The runner's Docker Hub login is sometimes refused; the images needed here are public.
       - run: docker logout
       - name: Build
+        env:
+          REF: ${{ needs.plan.outputs.ref }}
         run: |
           docker pull -q "$BASE"
           base=$(docker image inspect "$BASE" --format '{{index .RepoDigests 0}}')
           docker build -f docker/nginx/Dockerfile --label "org.opencontainers.image.base.name=$BASE" \
-            --label "org.opencontainers.image.base.digest=${base#*@}" -t image .
+            --label "org.opencontainers.image.base.digest=${base#*@}" \
+            --label "org.opencontainers.image.version=${REF:-none}" -t image .
       - name: An attack is blocked
         run: .github/scripts/smoke-test.sh ghcr.io/openappsec/agent:1.1.38 image http3
+      - name: Block pages
+        env:
+          REF: ${{ needs.plan.outputs.ref }}
+        run: |
+          # the schedule builds the newest tag, and v2 does not have this test yet
+          if [ "$REF" = v2 ]; then exit 0; fi
+          .github/scripts/block-page-test.sh ghcr.io/benerages/openappsec-agent:1.1.38-4 image
       - name: Brotli compresses
         run: |
           docker run -d --name brotli -p 127.0.0.1:8081:80 image sh -c '
@@ -116,6 +132,8 @@ jobs:
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: publish  # one after the other, also a tag and the schedule
     permissions:
       contents: read  # ghcr.io links the package to this repository
       packages: write
@@ -131,7 +149,16 @@ jobs:
           nginx=$(grep -Ex '[0-9]+\.[0-9]+\.[0-9]+' version)
           docker load -i image.tar.gz
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          for tag in "$nginx-${REF#v}" "$nginx" "${nginx%.*}" latest; do
+          tags=("$nginx-${REF#v}")
+          # A newer tag may have been published while this one was built
+          newest=$(git ls-remote --tags --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" |
+            sed -n 's#.*refs/tags/\(v[0-9][0-9]*\)$#\1#p' | sort -V | tail -n 1)
+          if [ "$REF" = "$newest" ]; then
+            tags+=("$nginx" "${nginx%.*}" latest)
+          else
+            echo "$newest is newer than $REF, so latest stays"
+          fi
+          for tag in "${tags[@]}"; do
             docker tag image "$IMAGE:$tag"
             docker push "$IMAGE:$tag"
           done

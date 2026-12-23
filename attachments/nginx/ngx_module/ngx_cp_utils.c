@@ -11,6 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+// Changed in the fork benerages/openappsec-attachment: memory of the block page.
 
 /// @file ngx_cp_utils.c
 #include "ngx_cp_utils.h"
@@ -58,7 +59,6 @@ static char web_response_body[256]; ///< Web response body static buffer.
 
 static ngx_uint_t web_response_uuid_size = 0;
 static char web_response_uuid[64]; ///< Web response body uuid buffer.
-static char incident[sizeof(web_response_uuid) + 16]; ///< Web response body uuid buffer with incident Id prefix.
 
 static ngx_uint_t add_event_id = 0;
 static ngx_uint_t redirect_location_size = 0; ///< Redirect location size.
@@ -557,9 +557,9 @@ set_custom_response_block_page(const ngx_str_t *title, const ngx_str_t *body, co
 
     web_triggers_response_code = response_code;
 
-    web_response_title_size = title->len;
-    web_response_body_size = body->len;
-    web_response_uuid_size = uuid->len;
+    web_response_title_size = ngx_min(title->len, sizeof(web_response_title));
+    web_response_body_size = ngx_min(body->len, sizeof(web_response_body));
+    web_response_uuid_size = ngx_min(uuid->len, sizeof(web_response_uuid) - 1);
 
     memcpy(web_response_uuid, uuid->data, web_response_uuid_size);
     web_response_uuid[web_response_uuid_size] = 0;
@@ -568,9 +568,6 @@ set_custom_response_block_page(const ngx_str_t *title, const ngx_str_t *body, co
     // Copies the provided variables into their respective response variables.
     memcpy(web_response_title, title->data, web_response_title_size);
     memcpy(web_response_body, body->data, web_response_body_size);
-    if (web_response_uuid_size >= sizeof(web_response_uuid)) {
-        web_response_uuid_size = sizeof(web_response_uuid) - 1;
-    }
 }
 
 void
@@ -582,7 +579,7 @@ set_redirect_response(const ngx_str_t *location, const ngx_str_t *uuid, uint add
 
     add_event_id = add_event_id_to_header;
     // Sets the redirection location data and the web response uuid.
-    redirect_location_size = location->len;
+    redirect_location_size = ngx_min(location->len, sizeof(redirect_location));
     memcpy(redirect_location, location->data, redirect_location_size);
     web_response_uuid_size = uuid->len;
     if (web_response_uuid_size >= sizeof(web_response_uuid)) {
@@ -628,16 +625,26 @@ get_block_page_response(ngx_http_request_t *request, ngx_chain_t (*out_chain)[7]
 {
     ngx_int_t idx;
     ngx_chain_t *tmp_next;
-    size_t incident_prefix_size = strlen("Incident Id: ");
+    static const char incident_prefix[] = "Incident Id: ";
+    size_t incident_prefix_size = strlen(incident_prefix);
+    u_char *data;
     ngx_buf_t *buf[7]; // Title prefix -> Title -> Body prefix -> Body -> UUID prefix -> UUID -> UUID suffix
-    ngx_str_t title  = { web_response_title_size, (u_char *)web_response_title };
-    ngx_str_t body = { web_response_body_size, (u_char *)web_response_body };
-    ngx_str_t uuid = { web_response_uuid_size + incident_prefix_size, (u_char *)incident };
+    ngx_str_t title  = { web_response_title_size, NULL };
+    ngx_str_t body = { web_response_body_size, NULL };
+    ngx_str_t uuid = { web_response_uuid_size + incident_prefix_size, NULL };
 
     if (web_response_title_size == 0 || web_response_body_size == 0) return NGX_ERROR_ERR;
 
-    memcpy(incident, "Incident Id: ", incident_prefix_size);
-    memcpy(incident + incident_prefix_size, web_response_uuid, web_response_uuid_size);
+    // The buffers are used until the client has the page, so they are in the memory of the request.
+    data = ngx_pnalloc(request->pool, title.len + body.len + uuid.len);
+    if (data == NULL) return NGX_ERROR_ERR;
+    title.data = data;
+    data = ngx_cpymem(data, web_response_title, title.len);
+    body.data = data;
+    data = ngx_cpymem(data, web_response_body, body.len);
+    uuid.data = data;
+    data = ngx_cpymem(data, incident_prefix, incident_prefix_size);
+    ngx_memcpy(data, web_response_uuid, web_response_uuid_size);
 
     for (idx = 0; idx < 7; idx++) {
         buf[idx] = ngx_calloc_buf(request->pool);
