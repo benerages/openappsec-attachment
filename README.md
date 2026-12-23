@@ -1,3 +1,27 @@
+> **Unofficial fork.** This is a fork of [openappsec/attachment](https://github.com/openappsec/attachment), maintained for use with [openappsec-ui](https://github.com/benerages/openappsec-ui) and local management. It is not affiliated with or supported by Check Point. Please report problems with this fork here, not upstream.
+
+## This fork
+
+`docker build --pull -f docker/nginx/Dockerfile -t openappsec-nginx .` builds the official nginx image (Alpine, x64) with this module and Brotli, for the newest stable nginx.
+
+Images are on `ghcr.io/benerages/openappsec-nginx`: `latest` is the newest stable nginx. Every six hours a workflow checks whether the official nginx image has changed, and then builds, tests and publishes anew. To get such updates, pull the image regularly.
+
+The modules are in `/usr/lib/nginx/modules/`; load them at the top of `nginx.conf`:
+
+```nginx
+load_module /usr/lib/nginx/modules/ngx_cp_attachment_module.so;
+load_module /usr/lib/nginx/modules/ngx_http_brotli_filter_module.so;
+load_module /usr/lib/nginx/modules/ngx_http_brotli_static_module.so;
+```
+
+Changes to upstream:
+
+- `docker/nginx/Dockerfile` and `.github/`: build, a test with a real attack, and the image.
+- `attachments/nginx/ngx_module/ngx_cp_hooks.c`: the agent gets the host name of HTTP/3 requests, so events show it and exceptions for a host match. The attack test checks this.
+- `attachments/nginx/ngx_module/nginx_version_configuration.sh`: checks the certificate when it downloads nginx, and can use a source that is already there (`NGINX_SOURCE_DIR`).
+
+---
+
 <div align=center>
 <img src="https://i2-s3-ui-static-content-prod-10.s3.eu-west-1.amazonaws.com/elpis/tree-no-bg-256.png" width="100" height="100"> 
 <h1>openappsec/attachment</h1>
