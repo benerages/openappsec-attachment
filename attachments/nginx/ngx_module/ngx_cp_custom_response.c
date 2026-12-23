@@ -1,3 +1,4 @@
+// Changed in the fork benerages/openappsec-attachment: rejecting a response (ngx_http_cp_finalize_rejected_request).
 // Copyright (C) 2022 Check Point Software Technologies Ltd. All rights reserved.
 
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,6 +17,7 @@
 #include "ngx_cp_custom_response.h"
 
 #include "ngx_cp_utils.h"
+#include "ngx_http_cp_attachment_module.h"
 
 ///
 /// @brief Pushes a key and value into a header list.
@@ -357,9 +359,13 @@ ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, int is_respon
     }
 
     if (is_response_phase) {
-        write_dbg(DBG_LEVEL_DEBUG, "Closing connection in response phase");
-        rc = NGX_HTTP_CLOSE;
-        goto CUSTOM_RES_OUT;
+        // The answer of the server is replaced, as in ngx_http_filter_finalize_request
+        void *session_ctx = ngx_http_get_module_ctx(request, ngx_http_cp_attachment_module);
+        ngx_http_clean_header(request);
+        ngx_memzero(request->ctx, sizeof(void *) * ngx_http_max_module);
+        ngx_http_set_ctx(request, session_ctx, ngx_http_cp_attachment_module);
+        request->filter_finalize = 1;
+        request->headers_out.status = http_res_code;
     }
 
     delete_headers_list(&request->headers_out.headers);
@@ -464,6 +470,10 @@ ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, int is_respon
     }
 
 CUSTOM_RES_OUT:
+    if (is_response_phase) {
+        // In a header filter the caller finalizes the request, and only once. An error ends it.
+        return rc == NGX_OK || rc == NGX_AGAIN || rc == NGX_DONE ? NGX_ERROR : rc;
+    }
     ngx_http_finalize_request(request, rc);
     return NGX_DONE;
 }
