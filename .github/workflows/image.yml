@@ -1,39 +1,91 @@
 name: Image
 
-# Pull requests and main: build and test. A tag v<number>, such as v1, also publishes the image.
+# Pull requests and main: build and test, with the newest stable nginx.
+# A tag v<number>, such as v1, also publishes the image.
+# Every six hours: if the official nginx image has changed (new nginx, or updates of Alpine), build the newest
+# tag again, test and publish. If the module does not work with a new nginx, the run fails and nothing is published.
 on:
   pull_request:
   push:
     branches: [main]
     tags: ["v[0-9]*"]
+  schedule:
+    - cron: "17 */6 * * *"
   workflow_dispatch:
-    inputs:
-      nginx_branch:
-        description: "nginx branch or release to try, for example 1.31 (empty: the default)"
 
 permissions:
   contents: read
 
+concurrency:
+  group: image-${{ github.ref }}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/openappsec-nginx
+  BASE: docker.io/library/nginx:stable-alpine
+
 jobs:
-  image:
-    runs-on: ubuntu-latest  # x64; upstream has no images for ARM
-    timeout-minutes: 90
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+      actions: write  # only to keep the schedule alive
     outputs:
-      nginx: ${{ steps.version.outputs.nginx }}
+      ref: ${{ steps.plan.outputs.ref }}
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
     steps:
-      - name: Check the tag
-        if: github.ref_type == 'tag'
-        run: echo "$GITHUB_REF_NAME" | grep -Ex 'v[0-9]+'
+      # GitHub switches a schedule off after 60 days without a commit
+      - name: Keep the schedule alive
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/image.yml/enable"
+      - name: Decide what to do
+        id: plan
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          ref='' build=true publish=false
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
+            ref=$(echo "$GITHUB_REF_NAME" | grep -Ex 'v[0-9]+')
+            publish=true
+          elif [ "$GITHUB_EVENT_NAME" = schedule ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            build=false
+            ref=$(git ls-remote --tags --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" |
+              sed -n 's#.*refs/tags/\(v[0-9][0-9]*\)$#\1#p' | sort -V | tail -n 1)
+            if [ -n "$ref" ]; then
+              echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+              official=$(docker buildx imagetools inspect "$BASE" --format '{{.Manifest.Digest}}')
+              ours=none
+              if docker pull -q "$IMAGE:latest"; then
+                ours=$(docker image inspect "$IMAGE:latest" --format '{{index .Config.Labels "org.opencontainers.image.base.digest"}}')
+              fi
+              echo "official $official, ours built from $ours"
+              if [ "$official" != "$ours" ]; then build=true publish=true; fi
+            fi
+          fi
+          { echo "ref=$ref"; echo "build=$build"; echo "publish=$publish"; } | tee -a "$GITHUB_OUTPUT"
+
+  image:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest  # x64; upstream has no images for ARM
+    timeout-minutes: 60
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.plan.outputs.ref }}
           persist-credentials: false
       # The runner's Docker Hub login is sometimes refused; the images needed here are public.
       - run: docker logout
       - name: Build
-        env:
-          BRANCH: ${{ inputs.nginx_branch }}
         run: |
-          docker build -f docker/nginx/Dockerfile ${BRANCH:+--build-arg "NGINX_BRANCH=$BRANCH"} -t image .
+          docker pull -q "$BASE"
+          base=$(docker image inspect "$BASE" --format '{{index .RepoDigests 0}}')
+          docker build -f docker/nginx/Dockerfile --label "org.opencontainers.image.base.name=$BASE" \
+            --label "org.opencontainers.image.base.digest=${base#*@}" -t image .
       - name: An attack is blocked
         run: .github/scripts/smoke-test.sh ghcr.io/openappsec/agent:1.1.38 image http3
       - name: Brotli compresses
@@ -44,26 +96,24 @@ jobs:
             exec nginx -c /tmp/n.conf -g "daemon off;"'
           curl -s --retry 10 --retry-all-errors -D - -o page.br -H 'Accept-Encoding: br' http://127.0.0.1:8081/ | grep -i '^content-encoding: br'
           docker rm -f brotli
-      - name: Read the nginx version
-        id: version
-        run: |
-          nginx=$(docker run --rm --entrypoint nginx image -v 2>&1 | sed 's#.*/##')
-          echo "$nginx" | grep -Ex '[0-9]+\.[0-9]+\.[0-9]+'
-          echo "nginx=$nginx" >> "$GITHUB_OUTPUT"
       - name: Save the tested image
-        if: github.event_name == 'push' && github.ref_type == 'tag'
-        run: docker save image | gzip > image.tar.gz
+        if: needs.plan.outputs.publish == 'true'
+        run: |
+          mkdir out
+          docker run --rm --entrypoint nginx image -v 2>&1 | sed 's#.*/##' | tee out/version
+          grep -Ex '[0-9]+\.[0-9]+\.[0-9]+' out/version
+          docker save image | gzip > out/image.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'push' && github.ref_type == 'tag'
+        if: needs.plan.outputs.publish == 'true'
         with:
           name: image
-          path: image.tar.gz
+          path: out
           retention-days: 1
 
   # A job of its own: only this one may write packages, and it runs nothing from the image.
   publish:
-    needs: image
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [plan, image]
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -75,12 +125,12 @@ jobs:
       - name: Publish
         env:
           TOKEN: ${{ github.token }}
-          IMAGE: ghcr.io/${{ github.repository_owner }}/openappsec-nginx
-          NGINX: ${{ needs.image.outputs.nginx }}
+          REF: ${{ needs.plan.outputs.ref }}
         run: |
+          nginx=$(grep -Ex '[0-9]+\.[0-9]+\.[0-9]+' version)
           docker load -i image.tar.gz
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          for tag in "$NGINX-${GITHUB_REF_NAME#v}" "$NGINX" "${NGINX%.*}" latest; do
+          for tag in "$nginx-${REF#v}" "$nginx" "${nginx%.*}" latest; do
             docker tag image "$IMAGE:$tag"
             docker push "$IMAGE:$tag"
           done

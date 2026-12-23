@@ -2,7 +2,9 @@
 
 ## This fork
 
-`docker build --pull -f docker/nginx/Dockerfile -t openappsec-nginx .` builds the official nginx image (Alpine, x64) with this module and Brotli, for the newest release of the branch in `NGINX_BRANCH`.
+`docker build --pull -f docker/nginx/Dockerfile -t openappsec-nginx .` builds the official nginx image (Alpine, x64) with this module and Brotli, for the newest stable nginx.
+
+Images are on `ghcr.io/benerages/openappsec-nginx`: `latest` is the newest stable nginx. Every six hours a workflow checks whether the official nginx image has changed, and then builds, tests and publishes anew. To get such updates, pull the image regularly.
 
 The modules are in `/usr/lib/nginx/modules/`; load them at the top of `nginx.conf`:
 

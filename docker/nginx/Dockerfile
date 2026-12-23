@@ -3,24 +3,22 @@
 #   docker build -f docker/nginx/Dockerfile -t openappsec-nginx .
 #
 # A module works only with the nginx version it was built for, so both modules are built here for the
-# newest release of the branch in NGINX_BRANCH. The build stops if the nginx source is not signed by an
+# newest release of the branch in NGINX_BRANCH, by default the newest stable one. The build stops if the nginx source is not signed by an
 # nginx developer, or if nginx does not load the modules.
 
-# a branch such as 1.30, or one release in full, such as 1.30.9
-ARG NGINX_BRANCH=1.30
+# stable (follows new stable branches by itself), a branch such as 1.30, or one release in full, such as 1.30.9
+ARG NGINX_BRANCH=stable
 
 # The build and the result start from the same image, so the modules always fit the version
 FROM docker.io/library/nginx:${NGINX_BRANCH}-alpine AS base
 
 FROM base AS build
-ARG NGINX_BRANCH
 # google/ngx_brotli has no releases; master as of 2026-10-22
 ARG NGX_BROTLI_REF=53e0fb55f250f48fe80c0ddbf6c0f7103cdbaae1
 
 RUN set -eux; \
     version="$(nginx -v 2>&1 | sed 's#.*/##')"; \
-    case "$version" in "${NGINX_BRANCH}"|"${NGINX_BRANCH}."*) ;; \
-        *) echo "unexpected nginx version: $version" >&2; exit 1 ;; esac; \
+    echo "$version" | grep -Ex '[0-9]+\.[0-9]+\.[0-9]+'; \
     mkdir -p /src; echo "$version" > /src/nginx.version; \
     apk add --no-cache bash git cmake make gcc g++ musl-dev linux-headers pkgconf \
         pcre2-dev openssl-dev zlib-dev brotli-dev dos2unix wget gnupg \
