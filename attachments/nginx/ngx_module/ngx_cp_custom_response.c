@@ -313,7 +313,6 @@ ngx_http_cp_finalize_custom_response_request(ngx_http_request_t *request)
     }
 
     write_dbg(DBG_LEVEL_DEBUG, "Successfully sent Custom Response headers");
-    if (request->header_only) goto CUSTOM_RESPONSE_OUT; // HEAD: no body
 
     // Send the response body using the chain data
     rc = ngx_http_output_filter(request, out_chain);
@@ -455,6 +454,7 @@ ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, int is_respon
                 "Failed to generate web response page. Returning response code: %d",
                 get_response_code()
             );
+            rc = NGX_ERROR; // the headers have promised a page
             goto CUSTOM_RES_OUT;
         }
         write_dbg(DBG_LEVEL_DEBUG, "Successfully generated web response page for rejected request");

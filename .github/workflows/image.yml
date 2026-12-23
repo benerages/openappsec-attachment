@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: image-${{ github.ref }}
+  group: image-${{ github.event_name }}-${{ github.ref }}
 
 defaults:
   run:
@@ -98,7 +98,12 @@ jobs:
       - name: An attack is blocked
         run: .github/scripts/smoke-test.sh ghcr.io/openappsec/agent:1.1.38 image http3
       - name: Block pages
-        run: .github/scripts/block-page-test.sh ghcr.io/benerages/openappsec-agent:1.1.38-4 image
+        env:
+          REF: ${{ needs.plan.outputs.ref }}
+        run: |
+          # the schedule builds the newest tag, and v2 does not have this test yet
+          if [ "$REF" = v2 ]; then exit 0; fi
+          .github/scripts/block-page-test.sh ghcr.io/benerages/openappsec-agent:1.1.38-4 image
       - name: Brotli compresses
         run: |
           docker run -d --name brotli -p 127.0.0.1:8081:80 image sh -c '

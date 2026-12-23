@@ -81,31 +81,34 @@ def frame(kind, flags, stream, payload=b""):
 def field(name, value):
     return b"\0" + bytes([len(name)]) + name.encode() + bytes([len(value)]) + value.encode()
 
-def attack2(window):
+class Attack2:
     """An attack over HTTP/2 from a client that takes this many bytes for now"""
-    s = socket.create_connection(("127.0.0.1", PORT), 5)
-    s.settimeout(2)
-    s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, struct.pack(">HI", 4, window)) + frame(8, 0, 0, MORE) +
-              frame(1, 5, 1, field(":method", "GET") + field(":scheme", "http") + field(":path", ATTACK) +
-                    field(":authority", "a.example.com")))
-    return s
+    def __init__(self, window):
+        self.socket = socket.create_connection(("127.0.0.1", PORT), 10)
+        self.received, self.page = b"", b""
+        self.socket.sendall(
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, struct.pack(">HI", 4, window)) + frame(8, 0, 0, MORE) +
+            frame(1, 5, 1, field(":method", "GET") + field(":scheme", "http") + field(":path", ATTACK) +
+                  field(":authority", "a.example.com")))
 
-def page2(s):
-    received, data = b"", b""
-    try:
-        while part := s.recv(65536):
-            received += part
-            while len(received) >= 9 and len(received) >= (end := 9 + int.from_bytes(received[:3], "big")):
-                kind, flags, payload = received[3], received[4], received[9:end]
-                received = received[end:]
-                if kind == 0:
-                    data += payload
-                    if flags & 1:
-                        return data
-    except TimeoutError:
-        pass
-    return data
+    def read_until(self, wanted, flag=0):
+        """Read until a frame of this kind, with this flag"""
+        while True:
+            size = 9 + int.from_bytes(self.received[:3], "big")
+            if len(self.received) < max(9, size):
+                part = self.socket.recv(65536)
+                if not part:
+                    sys.exit("the connection is closed")
+                self.received += part
+                continue
+            kind, flags, payload = self.received[3], self.received[4], self.received[9:size]
+            self.received = self.received[size:]
+            if kind == 0:
+                self.page += payload
+            if kind == wanted and flags & flag == flag:
+                return
 
+HEADERS, DATA, END = 1, 0, 1
 MORE = struct.pack(">I", 5_000_000)
 end, times = time.monotonic() + 60, 0
 while times < 5:
@@ -121,14 +124,19 @@ code, head, body = http1("HEAD", ATTACK)
 check("HEAD: the same length, but no page",
       code == 406 and not body and int(re.search(rb"(?i)content-length: (\d+)", head)[1]) == length, (code, len(body)))
 
-slow = attack2(0)
-first = page2(slow)
-other = re.search(ID, page2(attack2(1_000_000)))[1]
-slow.sendall(frame(8, 0, 1, MORE))
-page = first + page2(slow)
+slow = Attack2(0)
+slow.read_until(HEADERS)  # its page is ready now, and waits
+time.sleep(0.5)
+early = len(slow.page)
+fast = Attack2(1_000_000)
+fast.read_until(DATA, END)
+other = re.search(ID, fast.page)[1]
+slow.socket.sendall(frame(8, 0, 1, MORE))
+slow.read_until(DATA, END)
+page = slow.page
 own = re.search(ID, page)
 event = own and own[1]
-check("HTTP/2: two pages at the same time", len(page) == length and event and event != other, (len(page), event, other))
+check("HTTP/2: two pages at the same time", not early and len(page) == length and event and event != other, (early, len(page), event, other))
 
 sys.exit(bool(wrong))
 EOF2

@@ -772,10 +772,8 @@ get_custom_response_page(ngx_http_request_t *request, ngx_chain_t (*out_chain)[1
         return NGX_ERROR_ERR;
     }
     
-    // in the memory of the request, as in get_block_page_response
-    buf->pos = ngx_pnalloc(request->pool, custom_response_body.len);
-    if (buf->pos == NULL) return NGX_ERROR_ERR;
-    buf->last = ngx_cpymem(buf->pos, custom_response_body.data, custom_response_body.len);
+    buf->pos = custom_response_body.data;
+    buf->last = buf->pos + custom_response_body.len;
     buf->memory = 1;
     buf->last_buf = 1;
     buf->last_in_chain = 1;
