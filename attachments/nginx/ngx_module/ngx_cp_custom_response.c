@@ -359,12 +359,10 @@ ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, int is_respon
     }
 
     if (is_response_phase) {
-        // The answer of the server is replaced, as in ngx_http_filter_finalize_request
-        void *session_ctx = ngx_http_get_module_ctx(request, ngx_http_cp_attachment_module);
+        // The answer of the server is replaced, as in ngx_http_filter_finalize_request. Without its session,
+        // this module lets the new answer pass; the cleanup of the pool frees the session.
         ngx_http_clean_header(request);
         ngx_memzero(request->ctx, sizeof(void *) * ngx_http_max_module);
-        ngx_http_set_ctx(request, session_ctx, ngx_http_cp_attachment_module);
-        request->filter_finalize = 1;
         request->headers_out.status = http_res_code;
     }
 
@@ -394,6 +392,14 @@ ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, int is_respon
         if (get_add_event_id()) {
             // Add event ID into the header.
             ngx_add_event_id_to_header(request);
+        }
+
+        if (is_response_phase) {
+            request->headers_out.content_length_n = 0;
+            rc = ngx_http_send_header(request);
+            if (rc == NGX_ERROR || rc > NGX_OK || request->header_only) goto CUSTOM_RES_OUT;
+            rc = ngx_http_send_special(request, NGX_HTTP_LAST);
+            goto CUSTOM_RES_OUT;
         }
 
         request->keepalive = 1;
@@ -436,6 +442,7 @@ ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, int is_respon
         "Successfully sent response headers for rejected request."
         " Generating web response page for rejected request."
     );
+    if (is_response_phase && request->header_only) goto CUSTOM_RES_OUT; // HEAD: no body
 
     if (send_response_custom_body) {
         // Sending response custom body.
@@ -466,13 +473,23 @@ ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, int is_respon
         }
         out_chain[0].buf->last_buf = 1;
         out_chain[0].next = NULL;
-        ngx_http_output_filter(request, &out_chain[0]);
+        out_chain[0].buf->last_in_chain = 1;
+        rc = ngx_http_output_filter(request, &out_chain[0]);
     }
 
 CUSTOM_RES_OUT:
     if (is_response_phase) {
-        // In a header filter the caller finalizes the request, and only once. An error ends it.
-        return rc == NGX_OK || rc == NGX_AGAIN || rc == NGX_DONE ? NGX_ERROR : rc;
+        // In a header filter the caller finalizes the request, and only once
+        if (!request->header_sent || (rc != NGX_OK && rc != NGX_AGAIN)) return NGX_ERROR;
+
+        // The answer is complete: the caller must not send the body of the server, only what is still buffered
+        request->header_only = 1;
+        if (request->upstream) {
+            request->upstream->cacheable = 0;
+            request->upstream->store = 0;
+            request->upstream->upgrade = 0;
+        }
+        return rc;
     }
     ngx_http_finalize_request(request, rc);
     return NGX_DONE;
