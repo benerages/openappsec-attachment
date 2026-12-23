@@ -35,7 +35,15 @@ jobs:
         run: |
           docker build -f docker/nginx/Dockerfile ${BRANCH:+--build-arg "NGINX_BRANCH=$BRANCH"} -t image .
       - name: An attack is blocked
-        run: .github/scripts/smoke-test.sh ghcr.io/openappsec/agent:1.1.38 image
+        run: .github/scripts/smoke-test.sh ghcr.io/openappsec/agent:1.1.38 image http3
+      - name: Brotli compresses
+        run: |
+          docker run -d --name brotli -p 127.0.0.1:8081:80 image sh -c '
+            { echo "load_module /usr/lib/nginx/modules/ngx_http_brotli_filter_module.so;"; cat /etc/nginx/nginx.conf; } > /tmp/n.conf
+            echo "brotli on;" > /etc/nginx/conf.d/brotli.conf
+            exec nginx -c /tmp/n.conf -g "daemon off;"'
+          curl -s --retry 10 --retry-all-errors -D - -o page.br -H 'Accept-Encoding: br' http://127.0.0.1:8081/ | grep -i '^content-encoding: br'
+          docker rm -f brotli
       - name: Read the nginx version
         id: version
         run: |

@@ -2,12 +2,20 @@
 
 ## This fork
 
-`docker build -f docker/nginx/Dockerfile -t openappsec-nginx .` builds the official nginx image (Alpine, x64) with this module and Brotli, for the newest release of the branch in `NGINX_BRANCH`.
+`docker build --pull -f docker/nginx/Dockerfile -t openappsec-nginx .` builds the official nginx image (Alpine, x64) with this module and Brotli, for the newest release of the branch in `NGINX_BRANCH`.
+
+The modules are in `/usr/lib/nginx/modules/`; load them at the top of `nginx.conf`:
+
+```nginx
+load_module /usr/lib/nginx/modules/ngx_cp_attachment_module.so;
+load_module /usr/lib/nginx/modules/ngx_http_brotli_filter_module.so;
+load_module /usr/lib/nginx/modules/ngx_http_brotli_static_module.so;
+```
 
 Changes to upstream:
 
 - `docker/nginx/Dockerfile` and `.github/`: build, a test with a real attack, and the image.
-- `attachments/nginx/ngx_module/ngx_cp_hooks.c`: the agent gets the host name of HTTP/3 requests.
+- `attachments/nginx/ngx_module/ngx_cp_hooks.c`: the agent gets the host name of HTTP/3 requests, so events show it and exceptions for a host match. The attack test checks this.
 - `attachments/nginx/ngx_module/nginx_version_configuration.sh`: checks the certificate when it downloads nginx, and can use a source that is already there (`NGINX_SOURCE_DIR`).
 
 ---

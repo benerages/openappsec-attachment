@@ -23,6 +23,7 @@ source ${NGINX_VERSION_CONF_OUTPUT_PATH}
 
 CURRENT_PWD=$(pwd)
 
+[ -z "${NGINX_SOURCE_DIR}" ] || NGINX_SOURCE_DIR=$(realpath "${NGINX_SOURCE_DIR}")
 mkdir -p ${BUILD_OUTPUT_DIR}
 cd ${BUILD_OUTPUT_DIR}
 
@@ -33,7 +34,7 @@ else
     wget https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz
 fi
 if [[ $? != 0 ]]; then
-    echo "Failed to get NGINX source code. Path used: 'https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz'"
+    echo "Failed to get NGINX source code. Path used: '${NGINX_SOURCE_DIR:-https://nginx.org/download}/nginx-${NGINX_VERSION}.tar.gz'"
     exit 1
 fi
 

@@ -1758,6 +1758,7 @@ ngx_http_cp_res_body_filter(ngx_http_request_t *request, ngx_chain_t *body_chain
     return res;
 }
 
+#ifdef NGX_HTTP_VERSION_30  // nginx 1.25 and later
 ///
 /// @brief Adds the Host header to an HTTP/3 request that names its host in ":authority" only.
 /// @details nginx does this itself for HTTP/2, but not for HTTP/3. Without the header the nano service
@@ -1790,6 +1791,7 @@ add_missing_host_header(ngx_http_request_t *request)
 
     return NGX_OK;
 }
+#endif
 
 ///
 /// @brief Dynamic wrapper for request header handler that chooses sync or async based on configuration.
@@ -1804,7 +1806,9 @@ add_missing_host_header(ngx_http_request_t *request)
 ngx_int_t
 ngx_http_cp_req_header_handler(ngx_http_request_t *request)
 {
+#ifdef NGX_HTTP_VERSION_30
     if (add_missing_host_header(request) != NGX_OK) return NGX_HTTP_INTERNAL_SERVER_ERROR;
+#endif
 
 #ifdef NGINX_ASYNC_SUPPORTED
     if (is_ngx_cp_async_mode_enabled_for_request(request)) {

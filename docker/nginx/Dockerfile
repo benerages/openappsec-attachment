@@ -42,12 +42,13 @@ RUN set -eux; \
     tar -xzf "nginx-$version.tar.gz"; \
     mv "nginx-$version" nginx
 
-# Brotli, fixed to one commit, so git checks its content
+# Brotli, fixed to one commit, so git checks its content. It uses the headers of Alpine's Brotli package,
+# because the module is also linked with that library.
 RUN set -eux; \
     git init -q /src/ngx_brotli; cd /src/ngx_brotli; \
     git fetch -q --depth 1 https://github.com/google/ngx_brotli "${NGX_BROTLI_REF}"; \
     git checkout -q FETCH_HEAD; \
-    git submodule update -q --init --depth 1
+    mkdir -p deps/brotli/c; ln -s /usr/include deps/brotli/c/include
 
 COPY . /src/attachment
 
@@ -73,8 +74,9 @@ RUN --network=none set -eux; \
 
 FROM base
 LABEL org.opencontainers.image.source=https://github.com/benerages/openappsec-attachment \
-      org.opencontainers.image.licenses=Apache-2.0
+      org.opencontainers.image.licenses="Apache-2.0 AND BSD-2-Clause"
 COPY LICENSE NOTICE /licenses/
+COPY --from=build /src/ngx_brotli/LICENSE /licenses/LICENSE.ngx_brotli
 RUN apk add --no-cache libstdc++ brotli-libs
 COPY --from=build /out/lib/ /usr/lib/
 COPY --from=build /out/modules/ /usr/lib/nginx/modules/
