@@ -1118,7 +1118,7 @@ ngx_http_cp_res_header_filter_core(ngx_http_request_t *request, int filter_mode)
 
     if (final_res == NGX_HTTP_FORBIDDEN) {
         handle_inspection_success(session_data_p);
-        return ngx_http_cp_finalize_rejected_request(request, 0);
+        return ngx_http_cp_finalize_rejected_request(request, 1);
     }
 
     if (final_res != NGX_OK) {

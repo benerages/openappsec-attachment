@@ -122,6 +122,8 @@ for host in app.example.com other.example.net; do
 done
 detected=$(status detect.example.com "$attack")
 [ "$detected" = 200 ] || { echo "an attack gets $detected on the rule that only detects"; exit 1; }
+docker exec "$name-nginx" sh -c 'nginx -t 0>/tmp/stdin 2>/dev/null && [ ! -s /tmp/stdin ]' ||
+  { echo "nginx -t fails or writes to its input"; exit 1; }
 if [ -n "$http3" ]; then
   answer=$(docker run --rm --network "container:$name-nginx" --entrypoint curl \
     alpine/curl-http3@sha256:b0cb55696adcaf5714958926a28ce78a5fa72f6a4aa8df2ec5b72f1cde8038e3 \

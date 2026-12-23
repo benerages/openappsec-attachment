@@ -1,3 +1,4 @@
+// Changed in the fork benerages/openappsec-attachment: early messages go to the error output (logging_data).
 // Copyright (C) 2022 Check Point Software Technologies Ltd. All rights reserved.
 
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -162,7 +163,9 @@ char shared_verdict_signal_path[128]; // Holds the path associating the attachme
 
 int registration_socket = -1; // Holds the file descriptor used for registering the instance.
 
-LoggingData logging_data = {0}; // Global logging data for shmem_ipc_2 (process-based)
+// Global logging data for shmem_ipc_2 (process-based). nginx logs through it before init_global_logging_data is
+// called, already while it reads the configuration: with zeros, everything would go to descriptor 0, the input.
+LoggingData logging_data = {.dbg_level = DBG_LEVEL_INFO, .fd = STDERR_FILENO};
 
 ///
 /// @brief Initialize global logging data if not already initialized
