@@ -1,3 +1,17 @@
+> **Unofficial fork.** This is a fork of [openappsec/attachment](https://github.com/openappsec/attachment), maintained for use with [openappsec-ui](https://github.com/benerages/openappsec-ui) and local management. It is not affiliated with or supported by Check Point. Please report problems with this fork here, not upstream.
+
+## This fork
+
+`docker build -f docker/nginx/Dockerfile -t openappsec-nginx .` builds the official nginx image (Alpine, x64) with this module and Brotli, for the newest release of the branch in `NGINX_BRANCH`.
+
+Changes to upstream:
+
+- `docker/nginx/Dockerfile` and `.github/`: build, a test with a real attack, and the image.
+- `attachments/nginx/ngx_module/ngx_cp_hooks.c`: the agent gets the host name of HTTP/3 requests.
+- `attachments/nginx/ngx_module/nginx_version_configuration.sh`: checks the certificate when it downloads nginx, and can use a source that is already there (`NGINX_SOURCE_DIR`).
+
+---
+
 <div align=center>
 <img src="https://i2-s3-ui-static-content-prod-10.s3.eu-west-1.amazonaws.com/elpis/tree-no-bg-256.png" width="100" height="100"> 
 <h1>openappsec/attachment</h1>

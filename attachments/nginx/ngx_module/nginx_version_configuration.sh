@@ -25,9 +25,14 @@ CURRENT_PWD=$(pwd)
 mkdir -p ${BUILD_OUTPUT_DIR}
 cd ${BUILD_OUTPUT_DIR}
 
-wget --no-check-certificate https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz
+# NGINX_SOURCE_DIR: take nginx-<version>.tar.gz from there, already checked, instead of downloading it
+if [ -n "${NGINX_SOURCE_DIR}" ]; then
+    cp "${NGINX_SOURCE_DIR}/nginx-${NGINX_VERSION}.tar.gz" .
+else
+    wget https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz
+fi
 if [[ $? != 0 ]]; then
-    echo "Failed to download NGINX source code. Path used: 'https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz'"
+    echo "Failed to get NGINX source code. Path used: 'https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz'"
     exit 1
 fi
 

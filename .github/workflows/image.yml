@@ -1,0 +1,48 @@
+name: Image
+
+# Pull requests and main: build and test. A tag v<number>, such as v1, also publishes the image.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
+    inputs:
+      nginx_branch:
+        description: "nginx branch or release to try, for example 1.31 (empty: the default)"
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest  # x64; upstream has no images for ARM
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The runner's Docker Hub login is sometimes refused; the images needed here are public.
+      - run: docker logout
+      - name: Build
+        env:
+          BRANCH: ${{ inputs.nginx_branch }}
+        run: |
+          docker build -f docker/nginx/Dockerfile ${BRANCH:+--build-arg "NGINX_BRANCH=$BRANCH"} -t image .
+      - name: An attack is blocked
+        run: .github/scripts/smoke-test.sh ghcr.io/openappsec/agent:1.1.38 image
+      - name: Publish
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          TOKEN: ${{ github.token }}
+          IMAGE: ghcr.io/${{ github.repository_owner }}/openappsec-nginx
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          nginx=$(docker run --rm --entrypoint nginx image -v 2>&1 | sed 's#.*/##')
+          for tag in "$nginx-${GITHUB_REF_NAME#v}" "$nginx" "${nginx%.*}" latest; do
+            docker tag image "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
