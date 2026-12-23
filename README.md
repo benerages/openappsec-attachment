@@ -18,6 +18,7 @@ Changes to upstream:
 
 - `docker/nginx/Dockerfile` and `.github/`: build, a test with a real attack, and the image.
 - `attachments/nginx/ngx_module/ngx_cp_hooks.c`: the agent gets the host name of HTTP/3 requests, so events show it and exceptions for a host match. The attack test checks this.
+- `attachments/nginx/ngx_module/ngx_cp_initializer.c`: messages from the time before the worker processes start go to the error output, not to the standard input, and only from the level "info" on. Before, `nginx -t` could hang if its input was a pipe.
 - `attachments/nginx/ngx_module/nginx_version_configuration.sh`: checks the certificate when it downloads nginx, and can use a source that is already there (`NGINX_SOURCE_DIR`).
 
 ---
