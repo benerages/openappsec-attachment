@@ -1,4 +1,5 @@
 // Copyright (C) 2022 Check Point Software Technologies Ltd. All rights reserved.
+// Changed in the fork benerages/openappsec-attachment: host name of HTTP/3 requests (add_missing_host_header).
 
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.

@@ -1,4 +1,5 @@
 #!/bin/bash
+# Changed in the fork benerages/openappsec-attachment: certificate check, NGINX_SOURCE_DIR.
 
 NGINX_VERSION_CONF_INPUT_PATH=/tmp/nginx.sourcefile.ver
 if [ "${1}" == "--docker" ]; then

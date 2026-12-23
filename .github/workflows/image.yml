@@ -18,10 +18,12 @@ jobs:
   image:
     runs-on: ubuntu-latest  # x64; upstream has no images for ARM
     timeout-minutes: 90
-    permissions:
-      contents: read
-      packages: write
+    outputs:
+      nginx: ${{ steps.version.outputs.nginx }}
     steps:
+      - name: Check the tag
+        if: github.ref_type == 'tag'
+        run: echo "$GITHUB_REF_NAME" | grep -Ex 'v[0-9]+'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -34,15 +36,43 @@ jobs:
           docker build -f docker/nginx/Dockerfile ${BRANCH:+--build-arg "NGINX_BRANCH=$BRANCH"} -t image .
       - name: An attack is blocked
         run: .github/scripts/smoke-test.sh ghcr.io/openappsec/agent:1.1.38 image
-      - name: Publish
+      - name: Read the nginx version
+        id: version
+        run: |
+          nginx=$(docker run --rm --entrypoint nginx image -v 2>&1 | sed 's#.*/##')
+          echo "$nginx" | grep -Ex '[0-9]+\.[0-9]+\.[0-9]+'
+          echo "nginx=$nginx" >> "$GITHUB_OUTPUT"
+      - name: Save the tested image
         if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: docker save image | gzip > image.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          name: image
+          path: image.tar.gz
+          retention-days: 1
+
+  # A job of its own: only this one may write packages, and it runs nothing from the image.
+  publish:
+    needs: image
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      - name: Publish
         env:
           TOKEN: ${{ github.token }}
           IMAGE: ghcr.io/${{ github.repository_owner }}/openappsec-nginx
+          NGINX: ${{ needs.image.outputs.nginx }}
         run: |
+          docker load -i image.tar.gz
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          nginx=$(docker run --rm --entrypoint nginx image -v 2>&1 | sed 's#.*/##')
-          for tag in "$nginx-${GITHUB_REF_NAME#v}" "$nginx" "${nginx%.*}" latest; do
+          for tag in "$NGINX-${GITHUB_REF_NAME#v}" "$NGINX" "${NGINX%.*}" latest; do
             docker tag image "$IMAGE:$tag"
             docker push "$IMAGE:$tag"
           done

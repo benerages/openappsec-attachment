@@ -6,7 +6,7 @@ set -eu
 agent_image=$1
 nginx_image=$2
 
-name=openappsec-smoke
+name=openappsec-smoke-$$
 dir=$(mktemp -d)
 clean() {
   docker rm -f -v "$name-agent" "$name-nginx" >/dev/null 2>&1 || true
@@ -14,6 +14,7 @@ clean() {
   rm -rf "$dir"
 }
 trap clean EXIT
+trap 'exit 1' INT TERM
 
 mkdir "$dir/policy"
 cat > "$dir/policy/local_policy.yaml" <<'EOF'
@@ -29,11 +30,21 @@ policies:
       practices: [webapp]
       triggers: [log]
       custom-response: forbidden
+    # a rule that only detects: shows that rules are told apart by their host
+    - host: "detect.example.com"
+      mode: detect-learn
+      practices: [webapp-detect]
+      triggers: [log]
+      custom-response: forbidden
 practices:
   - name: webapp
     web-attacks:
       minimum-confidence: high
       override-mode: prevent-learn
+  - name: webapp-detect
+    web-attacks:
+      minimum-confidence: high
+      override-mode: detect-learn
 log-triggers:
   - name: log
     appsec-logging: {detect-events: true, prevent-events: true, all-web-requests: false}
@@ -71,6 +82,7 @@ done
 docker run -d --name "$name-nginx" --ipc "container:$name-agent" -p 127.0.0.1::80 \
   -v "$name-shm:/dev/shm/check-point" -v "$dir/nginx.conf:/etc/nginx/nginx.conf:ro" "$nginx_image" >/dev/null
 address=$(docker port "$name-nginx" 80 | head -n 1)
+[ -n "$address" ] || { echo "nginx does not start:"; docker logs "$name-nginx" 2>&1 | tail -n 20; exit 1; }
 
 status() {
   curl -s -m 5 -o /dev/null -w '%{http_code}' -H "Host: $1" "http://$address$2" || true
@@ -94,7 +106,11 @@ while [ "$blocked" -lt 5 ]; do
   fi
   sleep 1
 done
-harmless=$(status app.example.com "/search?id=1")
-[ "$harmless" = 200 ] || { echo "a harmless request gets $harmless"; exit 1; }
+for host in app.example.com other.example.net; do
+  harmless=$(status "$host" "/search?id=1")
+  [ "$harmless" = 200 ] || { echo "a harmless request to $host gets $harmless"; exit 1; }
+done
+detected=$(status detect.example.com "$attack")
+[ "$detected" = 200 ] || { echo "an attack gets $detected on the rule that only detects"; exit 1; }
 docker exec "$name-agent" open-appsec-ctl --status | grep -E "^(Version|AI model|Policy load)"
 echo "attacks are blocked, harmless requests get through"
