@@ -4,7 +4,7 @@
 
 `docker build --pull -f docker/nginx/Dockerfile -t openappsec-nginx .` builds the official nginx image (Alpine, x64) with this module and Brotli, for the newest stable nginx.
 
-Images are on `ghcr.io/benerages/openappsec-nginx`: `latest` is the newest stable nginx. Every six hours a workflow checks whether the official nginx image has changed, and then builds, tests and publishes anew. To get such updates, pull the image regularly.
+Images are on `ghcr.io/benerages/openappsec-nginx`: `latest` is the newest stable nginx. Every six hours a workflow checks whether the official nginx image has changed or the newest version of this fork is missing, and then builds, tests and publishes anew. To get such updates, pull the image regularly.
 
 The modules are in `/usr/lib/nginx/modules/`; load them at the top of `nginx.conf`:
 
@@ -19,6 +19,7 @@ Changes to upstream:
 - `docker/nginx/Dockerfile` and `.github/`: build, a test with a real attack, and the image.
 - `attachments/nginx/ngx_module/ngx_cp_hooks.c`: the agent gets the host name of HTTP/3 requests, so events show it and exceptions for a host match. The attack test checks this.
 - `attachments/nginx/ngx_module/ngx_cp_custom_response.c`, `ngx_cp_hooks.c`: when the agent rejects the response of the server by its headers, as with `open-redirect`, the client gets the response of the policy, and nginx ends the request itself.
+- `attachments/nginx/ngx_module/ngx_cp_utils.c`, `ngx_cp_custom_response.c`: the block page is built in the memory of its request, and a blocked `HEAD` request gets no body.
 - `attachments/nginx/ngx_module/ngx_cp_initializer.c`: messages from the time before the worker processes start go to the error output, not to the standard input, and only from the level "info" on. Before, `nginx -t` could hang if its input was a pipe.
 - `attachments/nginx/ngx_module/nginx_version_configuration.sh`: checks the certificate when it downloads nginx, and can use a source that is already there (`NGINX_SOURCE_DIR`).
 

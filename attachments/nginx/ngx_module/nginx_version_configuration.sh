@@ -23,7 +23,9 @@ source ${NGINX_VERSION_CONF_OUTPUT_PATH}
 
 CURRENT_PWD=$(pwd)
 
-[ -z "${NGINX_SOURCE_DIR}" ] || NGINX_SOURCE_DIR=$(realpath "${NGINX_SOURCE_DIR}")
+if [ -n "${NGINX_SOURCE_DIR}" ]; then
+    NGINX_SOURCE_DIR=$(cd "${NGINX_SOURCE_DIR}" && pwd) || exit 1 # an empty path would mean to download
+fi
 mkdir -p ${BUILD_OUTPUT_DIR}
 cd ${BUILD_OUTPUT_DIR}
 

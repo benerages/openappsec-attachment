@@ -1,4 +1,5 @@
-// Changed in the fork benerages/openappsec-attachment: rejecting a response (ngx_http_cp_finalize_rejected_request).
+// Changed in the fork benerages/openappsec-attachment: rejecting a response (ngx_http_cp_finalize_rejected_request),
+// HEAD requests.
 // Copyright (C) 2022 Check Point Software Technologies Ltd. All rights reserved.
 
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -312,6 +313,7 @@ ngx_http_cp_finalize_custom_response_request(ngx_http_request_t *request)
     }
 
     write_dbg(DBG_LEVEL_DEBUG, "Successfully sent Custom Response headers");
+    if (request->header_only) goto CUSTOM_RESPONSE_OUT; // HEAD: no body
 
     // Send the response body using the chain data
     rc = ngx_http_output_filter(request, out_chain);
@@ -442,7 +444,7 @@ ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, int is_respon
         "Successfully sent response headers for rejected request."
         " Generating web response page for rejected request."
     );
-    if (is_response_phase && request->header_only) goto CUSTOM_RES_OUT; // HEAD: no body
+    if (request->header_only) goto CUSTOM_RES_OUT; // HEAD: no body
 
     if (send_response_custom_body) {
         // Sending response custom body.
