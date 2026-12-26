@@ -4,12 +4,12 @@
 #   docker build -f attachments/nginx/ngx_module/tests/observer/Dockerfile.asan -t observer-asan .
 # This is the Debian image of nginx, because the gcc of Alpine has no library for AddressSanitizer.
 FROM docker.io/library/nginx:stable AS base
-RUN apt-get update; apt-get install -y --no-install-recommends libasan8; rm -rf /var/lib/apt/lists/*
+RUN set -eux; apt-get update; apt-get install -y --no-install-recommends libasan8 libbrotli1; rm -rf /var/lib/apt/lists/*
 
 FROM base AS build
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends build-essential ca-certificates cmake dos2unix gnupg pkgconf wget \
+    apt-get install -y --no-install-recommends build-essential ca-certificates cmake dos2unix gnupg gpgv pkgconf wget \
         libbrotli-dev libpcre2-dev libssl-dev zlib1g-dev
 
 # The nginx source, signed by one of the developers, as in docker/nginx/Dockerfile
@@ -26,9 +26,10 @@ RUN set -eux; \
 COPY . /src/attachment
 
 # Both nginx and CMake take the compiler with its options from CC and CXX
+# AddressSanitizer has to find the library of C++ when nginx starts, and not only when nginx loads the module
 ENV SANITIZE="-fsanitize=address -fsanitize-recover=address -fno-omit-frame-pointer"
 RUN --network=none set -eux; \
-    export CC="gcc $SANITIZE" CXX="g++ $SANITIZE" ASAN_OPTIONS=detect_leaks=0 NGINX_SOURCE_DIR=/src; \
+    export CC="gcc $SANITIZE -Wl,--no-as-needed -lstdc++" CXX="g++ $SANITIZE" ASAN_OPTIONS=detect_leaks=0 NGINX_SOURCE_DIR=/src; \
     cd /src/attachment; \
     nginx -V > /tmp/nginx.ver 2>&1; \
     ./attachments/nginx/ngx_module/nginx_version_configuration.sh --conf /tmp/nginx.ver /build_out; \

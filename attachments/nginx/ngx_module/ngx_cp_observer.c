@@ -68,10 +68,8 @@ typedef struct {
     ngx_http_request_t *request;
 } ngx_cp_observer_cleanup;
 
-///
 /// @brief Ends the connection, or the attempt to connect.
 /// @param[in] reason The reason for the log.
-///
 static void
 end_connection(const char *reason)
 {
@@ -90,10 +88,8 @@ end_connection(const char *reason)
     pthread_setcancelstate(state, NULL);
 }
 
-///
 /// @brief Tells the other side to look into the ring. The value is not used there.
 /// @param[in] session_id Session's Id.
-///
 static void
 wake(uint32_t session_id)
 {
@@ -159,10 +155,8 @@ write_done(const ngx_http_cp_session_data *session, const ngx_http_request_t *re
     return observer_ring_write(&peer.ring, &fragment, &size, 1);
 }
 
-///
 /// @brief The cleanup of an observed session. The pool of the request is not used here, it ends at the moment.
 /// @param[in] data Pointer to ngx_cp_observer_cleanup.
-///
 static void
 finish_session(void *data)
 {
@@ -306,10 +300,8 @@ write_counters(void)
     if (result == OBSERVER_BROKEN) end_connection(BROKEN_REASON);
 }
 
-///
 /// @brief Checks the shared memory that the other side has sent, and maps it.
 /// @returns The memory, or NULL if anything is not as agreed.
-///
 static void *
 map_memory(int fd)
 {
@@ -328,10 +320,8 @@ map_memory(int fd)
     return memory == MAP_FAILED ? NULL : memory;
 }
 
-///
 /// @brief Looks once if the other side has answered the greeting. If the answer is right, the connection stands.
 /// @returns NGX_OK, NGX_AGAIN if there is no answer yet, or NGX_ERROR.
-///
 static ngx_int_t
 receive_answer(void)
 {
@@ -393,15 +383,6 @@ connect_to_peer(void)
     return NGX_OK;
 }
 
-/// @brief Checks if the other side has closed the connection. It never sends anything after its answer.
-static ngx_flag_t
-is_closed_by_peer(void)
-{
-    unsigned char byte;
-
-    return recv(peer.fd, &byte, 1, MSG_DONTWAIT) >= 0 || errno != EAGAIN;
-}
-
 /// @brief Writes one line to the log if a connection that stood has ended, also in a thread.
 static void
 log_end(void)
@@ -411,17 +392,17 @@ log_end(void)
     peer.end_reason = NULL;
 }
 
-///
 /// @brief Does the next step of the connection.
 /// @returns The time until the next step.
-///
 static ngx_msec_t
 advance_connection(void)
 {
     ngx_int_t result;
+    unsigned char byte;
 
     if (peer.number != 0) {
-        if (is_closed_by_peer()) {
+        // The other side never sends anything after its answer
+        if (recv(peer.fd, &byte, 1, MSG_DONTWAIT) >= 0 || errno != EAGAIN) {
             end_connection("oas-agent has closed it");
         } else if (memcmp(&counters, &written_counters, sizeof(counters)) != 0) {
             write_counters();
