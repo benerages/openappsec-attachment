@@ -534,6 +534,7 @@ write_pos_is_never_read_back(void)
         uint32_t segments = all_segments[i];
         uint32_t w = 0;
         Ring ring = new_ring(segments);
+        Ring expected = new_ring(segments); // the bytes that the ring has after a message
 
         for (k = 0; k < 2000; k++) {
             uint32_t length = random_between(1, bytes_of(segments < 16 ? segments : 16));
@@ -552,17 +553,20 @@ write_pos_is_never_read_back(void)
                 CHECK_REFUSED(&ring, write_bytes(&ring, pool + offset, length), OBSERVER_FULL);
                 continue;
             }
-            CHECK(write_bytes(&ring, pool + offset, length) == OBSERVER_WRITTEN);
-            CHECK(*value(&ring, at) == length);
-            for (j = 1; j < n; j++) CHECK(*value(&ring, at + j) == FURTHER);
+            memcpy(expected.base, ring.base, ring.bytes);
+            *value(&expected, at) = (uint16_t)length;
+            for (j = 1; j < n; j++) *value(&expected, at + j) = FURTHER;
             if (at != w) {
-                for (j = w; j < segments; j++) CHECK(*value(&ring, j) == FURTHER);
+                for (j = w; j < segments; j++) *value(&expected, j) = FURTHER;
             }
-            CHECK(memcmp(ring.base + 4178 + (size_t)at * SEGMENT, pool + offset, length) == 0);
+            memcpy(expected.base + 4178 + (size_t)at * SEGMENT, pool + offset, length);
             w = (at + n) % segments;
-            CHECK(*field(&ring, 76) == w);
+            *field(&expected, 76) = (uint16_t)w;
+            CHECK(write_bytes(&ring, pool + offset, length) == OBSERVER_WRITTEN);
+            CHECK(memcmp(ring.base, expected.base, ring.bytes) == 0);
             written++;
         }
+        free_ring(&expected);
         free_ring(&ring);
     }
     CHECK(written > 0);

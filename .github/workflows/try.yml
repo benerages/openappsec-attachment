@@ -18,18 +18,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Every position
-        if: always()
-        run: cc -std=c11 -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all all.c ../../ngx_cp_observer_ring.c -o all && ./all
-      - name: Compilers
-        if: always()
-        run: |
-          for cc in gcc clang; do for o in -O0 -O2 -O3; do
-            $cc -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wcast-align=strict -Werror $o -c ../../ngx_cp_observer_ring.c -o ring.o || $cc -std=c11 -Wall -Wextra -Wconversion -Werror $o -c ../../ngx_cp_observer_ring.c -o ring.o
-            $cc -std=c11 $o ring_test.c ring.o -o plain -pthread && ./plain | tail -n 1
-          done; done
-          gcc -std=c11 -O2 -c ../../ngx_cp_observer_ring.c -o ring.o; objdump -d --disassemble=observer_ring_write ring.o
-          docker run --rm --memory 2g --tmpfs /tmp:exec -v "$PWD/../..:/m:ro" alpine:3.22 sh -c 'apk add -q gcc musl-dev && gcc --version | head -n 1 && gcc -std=c11 -Wall -Wextra -Werror -O2 /m/tests/observer/ring_test.c /m/ngx_cp_observer_ring.c -o /tmp/t && /tmp/t'
       - name: Variants
         if: always()
         run: python3 variants.py

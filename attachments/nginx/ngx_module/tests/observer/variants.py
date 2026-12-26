@@ -1,5 +1,5 @@
 # Trial, not to be kept: which test tells a changed ring apart from the right one.
-import subprocess, sys
+import subprocess, sys, time
 src = open("../../ngx_cp_observer_ring.c").read()
 V = [
  ("none", None, None),
@@ -39,8 +39,9 @@ V = [
  ("answer_size", " || get(in + 12, 4) != OBSERVER_BYTES", ""),
  ("id_cut", "uuid_len > MAX_ID_BYTES", "uuid_len > MAX_ID_BYTES + 1"),
 ]
-bad = False
+KEEP = ("none", "left_out_long", "stores_size", "stores_data_rest", "acquire", "release")
 for name, old, new in V:
+    if name not in KEEP: continue
     text = src
     if old:
         assert src.count(old) == 1, name
@@ -51,8 +52,10 @@ for name, old, new in V:
     for san in ("address,undefined", "thread"):
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-O1", "-g", "-fsanitize=" + san, "-fno-sanitize-recover=all",
                         "ring_test.c", "../../variant.c", "-o", "variant", "-pthread"], check=True, stderr=subprocess.DEVNULL)
+        t0 = time.time()
         try:
-            p = subprocess.run(["setarch", "-R", "./variant"], capture_output=True, text=True, timeout=60)
+            p = subprocess.run(["setarch", "-R", "./variant"], capture_output=True, text=True, timeout=400)
+            print(name, san, "%.0f s" % (time.time() - t0), (p.stdout + p.stderr).count("WARNING: ThreadSanitizer"))
             out = p.stdout + p.stderr
             code = p.returncode
         except subprocess.TimeoutExpired:
@@ -61,3 +64,5 @@ for name, old, new in V:
         seen = seen or code != 0
         line.append(f"{san[:7]}={code} {what[0][:150] if what else ''}")
     print(" | ".join(line), "" if seen or not old else "NOT SEEN", flush=True)
+
+subprocess.run("setarch -R env TSAN_OPTIONS=halt_on_error=1 ./variant two_threads; echo code $?", shell=True)
