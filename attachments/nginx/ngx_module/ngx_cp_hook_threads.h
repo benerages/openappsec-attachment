@@ -31,6 +31,7 @@ struct ngx_http_cp_event_thread_ctx_t
     ngx_http_request_t *request; ///< NGINX request.
     ngx_http_cp_session_data *session_data_p; ///< Provided session data.
     ngx_chain_t *chain; ///< only relevant to body filters
+    size_t chain_offset; ///< Bytes of the first buffer in chain that were sent, only relevant to body filters
 
     /// Connection results with the attachment service
     /// - #NGX_OK

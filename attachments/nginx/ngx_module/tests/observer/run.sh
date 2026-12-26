@@ -30,7 +30,7 @@ cc -std=c11 -Wall -Wextra -Werror -O2 -static "$here/peer.c" "$here/../../ngx_cp
 docker network create --label "$label" "$label" >/dev/null
 
 cat > "$dir/driver.py" <<'EOF2'
-import collections, json, os, re, socket, struct, subprocess, sys, threading, time
+import collections, json, os, re, socket, struct, subprocess, sys, threading, time, zlib
 
 DIR, LABEL, AGENT_IMAGE, NGINX_IMAGE = sys.argv[1:5]
 WANTED = sys.argv[5:]
@@ -50,11 +50,14 @@ policies:
   specific-rules:
     - {host: "code.example.com", mode: prevent-learn, practices: [webapp], triggers: [log], custom-response: code}
     - {host: "redirect.example.com", mode: prevent-learn, practices: [redirects], triggers: [log], custom-response: page}
+    - {host: "response.example.com", mode: prevent-learn, practices: [responses], triggers: [log], custom-response: page}
 practices:
   - name: webapp
     web-attacks: {minimum-confidence: high, override-mode: prevent-learn}
   - name: redirects
     web-attacks: {minimum-confidence: high, override-mode: prevent-learn, protections: {open-redirect: prevent}}
+  - name: responses
+    web-attacks: {minimum-confidence: high, override-mode: prevent-learn, protections: {error-disclosure: prevent}}
 log-triggers:
   - name: log
     appsec-logging: {detect-events: true, prevent-events: true, all-web-requests: false}
@@ -86,6 +89,15 @@ CONFIGURATIONS = {
     "limited": handler_configuration(
         NGINX_inspection_mode=1, NGINX_request_processing_timeout_msec=60000, Max_Sessions_Per_Minute=30),
 }
+
+# The agent ends the examination of a body at this size
+BODY_LIMIT = 100000
+RESPONSE_LIMIT = 20000
+for name, result in (("dropping", "Drop"), ("accepting", "Accept")):
+    CONFIGURATIONS[name] = handler_configuration(
+        NGINX_inspection_mode=1, NGINX_request_processing_timeout_msec=60000,
+        Max_Request_Body_Size=BODY_LIMIT, Request_Size_Limit_Verdict=result,
+        Max_Response_Body_Size=RESPONSE_LIMIT, Response_Size_Limit_Verdict=result)
 
 class Failure(Exception):
     pass
@@ -298,6 +310,8 @@ SERVER_BEHIND = """
     location /absent { return 404 "absent"; }
     location /go { return 302 $arg_url; }
     location /failing { return 503 "later"; }
+    location /reader/ { proxy_pass http://127.0.0.1:81/; }
+    location /files/ { root /observer; default_type text/html; }
   }
 """
 SOCKET = "waf_observer_socket /observer/socket;"
@@ -462,6 +476,26 @@ def a_get_is_start_headers_end_answer_done():
         check(flags(session) == ANSWERED | INSPECTED and done.fields["status"] == "200", "done is", done.fields)
     counters = setup.settled()
     check(counters["written"] >= 3 and counters["dropped"] == counters["unobserved"] == 0, "the counters are", counters)
+
+MAX_PIECE = 32 * 1024
+
+def numbered(size):
+    """A body that is different at each place"""
+    return b"".join(b"%07d " % i for i in range(size // 8 + 1))[:size]
+
+def pieces(session):
+    return [int(message.fields["length"]) for message in session if message.kind == BODY]
+
+def check_content(session, body):
+    """The pieces are the body from its beginning, in order and each byte once. The rest of the body can be missing"""
+    at = 0
+    for message in session:
+        if message.kind == BODY:
+            length = int(message.fields["length"])
+            check(length <= MAX_PIECE, "a piece has", length, "bytes")
+            check(int(message.fields["crc"]) == zlib.crc32(body[at:at + length]), "another piece is expected at", at)
+            at += length
+    check(at <= len(body), "the pieces have", at, "bytes")
 
 def check_body(session, size):
     """The order of the kinds, and the length of the body"""
@@ -923,6 +957,223 @@ def http2_and_slow_body():
     print("  300 bytes came in", kinds(session).count(BODY), "pieces")
     check(kinds(session).count(BODY) > 10, "the body did not come in pieces")
 
+def upload_http2(nginx, path, body, seconds=60):
+    """One request with a body that waits for the window of the stream. Returns how much of the body was sent"""
+    def field(name, content):
+        return b"\0" + bytes([len(name)]) + name.encode() + bytes([len(content)]) + content.encode()
+    head = b"".join(field(*pair) for pair in (
+        (":method", "POST"), (":scheme", "http"), (":path", path), (":authority", "a.example.com"),
+        ("content-type", "text/plain")))
+    window, at, received = 65535, 0, b""
+    with socket.create_connection(("127.0.0.1", nginx.port), seconds) as s:
+        s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0) + frame(1, 4, 1, head))
+        while True:
+            while at < len(body) and window > 0:
+                part = body[at:at + min(window, 16384)]
+                at += len(part)
+                window -= len(part)
+                s.sendall(frame(0, at == len(body), 1, part))
+            part = s.recv(65536)
+            check(part, "the connection was closed")
+            received += part
+            while len(received) >= 9 and len(received) >= 9 + int.from_bytes(received[:3], "big"):
+                size, kind, flag = int.from_bytes(received[:3], "big"), received[3], received[4]
+                stream, payload = int.from_bytes(received[5:9], "big"), received[9:9 + size]
+                check(kind not in (3, 7), "the stream or the connection was refused")
+                if kind == 8 and stream == 1:
+                    window += int.from_bytes(payload, "big")
+                if kind == 4 and not flag & 1:
+                    for i in range(0, size, 6):
+                        name, content = struct.unpack(">HI", payload[i:i + 6])
+                        window += content - 65535 if name == 4 else 0
+                    s.sendall(frame(4, 1, 0))
+                if kind in (0, 1) and flag & 1:
+                    return at
+                received = received[9 + size:]
+
+TEXT = [("Content-Type", "text/plain")]
+FORM = [("Content-Type", "application/x-www-form-urlencoded")]
+
+def buffered(size, *more):
+    """A location with this client_body_buffer_size"""
+    return f"location /{size}/ {{ {OBSERVED} client_body_buffer_size {size}; {' '.join(more)} {BEHIND} }}"
+
+def large_buffers_arrive_in_pieces():
+    sizes = (32767, 32768, 32769, 65535, 65536, 65537, 70000, 131071, 131072, 131073, 1024 * 1024)
+    more = "\n".join(buffered(size) for size in ("32k", "64k", "128k", "2m"))
+    direct = f"location /direct/ {{ {OBSERVED} client_body_buffer_size 128k; proxy_request_buffering off; proxy_http_version 1.1; proxy_pass http://127.0.0.1:81/reader/; }}"
+    setup = Setup(configuration(server="http2 on;", more=more + direct))
+    for buffer in ("32k", "64k", "128k", "2m", "direct"):
+        for size in sizes:
+            path, body = f"/{buffer}/{size}/", numbered(size)
+            status, _, _ = setup.nginx.request("POST", path + "one", body, headers=TEXT)
+            check(status == 200, path, "the status is", status)
+            check(upload_http2(setup.nginx, path + "two", body) == size, "the body was not read")
+            for version in "one", "two":
+                session, = setup.peer.finished(path + version, 1)
+                check_body(session, size)
+                check_content(session, body)
+                without_flags(session, LOST)
+            if size == sizes[-1]:
+                print(f"  {buffer}: {size} bytes came in pieces of {dict(collections.Counter(pieces(session)))}")
+
+def the_last_piece_is_examined():
+    more = "\n".join(buffered(size) for size in ("32k", "128k", "2m"))
+    setup = Setup(configuration(more=more))
+    for buffer in "32k", "128k", "2m":
+        for size in 1000, 70000, 140000:
+            path = f"/{buffer}/{size}"
+            body = b"other=" + b"a" * size + b"&id=1'%20OR%201=1--"
+            status, _, _ = setup.nginx.request("POST", path, body, headers=FORM)
+            session, = setup.peer.finished(path, 1)
+            check(status == 406, path, "the status is", status, "for", pieces(session))
+            check_blocked_body(session)
+            check_content(session, body)
+
+def an_answer_between_two_pieces_ends_the_examination():
+    for name, verdict, expected in ("dropping", "2", (403, 406)), ("accepting", "1", (200,)):
+        setup = Setup(configuration(more=buffered("2m")), agent=name)
+        for size in BODY_LIMIT - 1, BODY_LIMIT, BODY_LIMIT + 100000, 1024 * 1024:
+            path, body = f"/2m/{size}", numbered(size)
+            status, _, _ = setup.nginx.request("POST", path, body, headers=TEXT)
+            session, = setup.peer.finished(path, 1)
+            check_content(session, body)
+            if size < BODY_LIMIT:
+                check(status == 200, path, "the status is", status)
+                check_body(session, size)
+                continue
+            check(status in expected, path, "the status is", status, "for", kinds(session), verdicts(session))
+            check(verdicts(session)[-1] == verdict, path, "the verdicts are", verdicts(session))
+            sent = sum(pieces(session))
+            check(BODY_LIMIT <= sent <= BODY_LIMIT + MAX_PIECE, path, "the pieces have", sent, "bytes")
+            check((END in kinds(session)) == (sent == size), path, "the kinds are", kinds(session))
+        check(setup.nginx.try_status("/after") == 200, "there is no answer")
+        setup.remove()
+
+def without_chunks(headers, body):
+    """The body without its transfer encoding, as far as it is there"""
+    if ("transfer-encoding", "chunked") not in [(name.lower(), content) for name, content in headers]:
+        return body
+    result = b""
+    while re.match(rb"[0-9a-f]+\r\n", body):
+        size, _, body = body.partition(b"\r\n")
+        result += body[:int(size, 16)]
+        body = body[int(size, 16) + 2:]
+    return result
+
+def large_response_buffers_arrive_in_pieces():
+    host = "response.example.com"
+    buffers = "proxy_buffers 4 128k; proxy_buffer_size 128k; proxy_busy_buffers_size 256k;"
+    for name in "dropping", "accepting":
+        small = f"location /files/small/ {{ {OBSERVED} proxy_buffers 64 4k; {BEHIND} }}"
+        setup = Setup(configuration(location=f"{OBSERVED} {buffers}", more=small), agent=name)
+        files = os.path.join(setup.folder, "files")
+        for folder in files, os.path.join(files, "small"):
+            os.mkdir(folder)
+            os.chmod(folder, 0o755)
+        until(60, "the rule is there", lambda: setup.nginx.try_status(ATTACK, host) == 406)
+        for path, size in [(path, size) for path in ("", "small/") for size in (10000, 50000, 131072, 500000)]:
+            path, body = f"/files/{path}{size}", numbered(size)
+            with open(setup.folder + path, "wb") as file:
+                file.write(body)
+            os.chmod(file.name, 0o644)
+            try:
+                _, headers, found = setup.nginx.request("GET", path, host=host)
+                found = without_chunks(headers, found)
+            except Failure:
+                found = b""  # nginx ends the connection of a response that is blocked this late
+            session, = setup.peer.finished(path, 1)
+            print(f"  {name} {path}: {len(found)} of {size} bytes, done is", session[-1].fields)
+            # With small buffers, the first piece is below the limit of the agent
+            if name == "dropping" and size > RESPONSE_LIMIT and not path.startswith("/files/small/"):
+                check(flags(session) & BLOCKED_RESPONSE and found != body, "the response was not blocked")
+            else:
+                check(found == body, "the response has another body")
+                without_flags(session, BLOCKED_RESPONSE)
+        check(setup.nginx.try_status("/after") == 200, "there is no answer")
+        setup.remove()
+
+def in_chunks(nginx, path, chunks, headers, seconds=30):
+    """A body with Transfer-Encoding: chunked that is sent at once. Returns the status"""
+    data = f"POST {path} HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n"
+    data += "".join(f"{name}: {content}\r\n" for name, content in headers)
+    data = data.encode() + b"\r\n" + b"".join(b"%x\r\n%s\r\n" % (len(c), c) for c in chunks) + b"0\r\n\r\n"
+    with socket.create_connection(("127.0.0.1", nginx.port), seconds) as s:
+        s.sendall(data)
+        answer = b""
+        while b"\r\n\r\n" not in answer:
+            part = s.recv(65536)
+            check(part, "there is no answer to", path)
+            answer += part
+        return int(answer.split()[1])
+
+def many_small_buffers_arrive_once():
+    # nginx gives each chunk of more than 128 bytes a buffer of its own, and reads as many bytes of them at once as a
+    # buffer for headers has
+    size = 129
+    setup = Setup(configuration(server="large_client_header_buffers 4 64k;", more=buffered("2m")))
+    for place in "chunks", "2m":
+        for count in 10, 90, 240, 1000:
+            path, body = f"/{place}/{count}/", numbered(count * size)
+            chunks = [body[i:i + size] for i in range(0, len(body), size)]
+            status = in_chunks(setup.nginx, path, chunks, TEXT)
+            check(status == 200, path, "the status is", status)
+            session, = setup.peer.finished(path, 1)
+            print(f"  {path}: {len(pieces(session))} pieces, {len(verdicts(session))} answers")
+            check_content(session, body)
+            check_body(session, len(body))
+            if count >= 240:
+                # The number is the place of the buffer in the chain, also after an answer
+                numbers = [int(message.fields["number"]) for message in session if message.kind == BODY]
+                check(max(numbers) > 110, path, "the numbers are", numbers)
+        # The agent can answer before it has read all of them
+        chunks = [b"id=1'%20OR%201=1--&other=" + b"a" * size] + [b"a" * size] * 1000
+        path = f"/{place}/blocked/"
+        status = in_chunks(setup.nginx, path, chunks, FORM)
+        session, = setup.peer.finished(path, 1)
+        check(status == 406, path, "the status is", status, "for", verdicts(session))
+        check_content(session, b"".join(chunks))
+        check(setup.nginx.try_status(f"/{place}/after") == 200, "there is no answer")
+
+def a_run_of_buffers_leaves_half_of_the_queue():
+    # With its own fields, a message with 4090 bytes needs two segments of the queue
+    size = 4090
+    setup = Setup(configuration(server="large_client_header_buffers 4 2m;", more=buffered("2m")))
+    for count in 100, 1000:
+        path, body = f"/2m/{count}/", numbered(count * size)
+        status = in_chunks(setup.nginx, path, [body[i:i + size] for i in range(0, len(body), size)], TEXT)
+        check(status == 200, path, "the status is", status)
+        session, = setup.peer.finished(path, 1)
+        print(f"  {path}: {len(pieces(session))} pieces, {len(verdicts(session))} answers")
+        check_content(session, body)
+        check_body(session, len(body))
+        without_flags(session, WAITED)
+
+def many_headers_arrive_in_packets():
+    setup = Setup(configuration(http=SOCKET + " large_client_header_buffers 32 16k;"))
+    for count, size in (5, 10), (25, 10), (25, 1000), (10, 9000):
+        headers = [(f"X-Number-{i}", str(i % 10) * size) for i in range(count)]
+        path = f"/headers/{count}/{size}"
+        status, _, _ = setup.nginx.request("GET", path, headers=headers)
+        check(status == 200, path, "the status is", status)
+        session, = setup.peer.finished(path, 1)
+        found = [tuple(header) for message in session if message.kind == HEADERS for header in message.headers]
+        check([h for h in found if h[0].startswith("X-Number-")] == headers, path, "the headers are not the same")
+        packets = [message for message in session if message.kind == HEADERS]
+        check([p.fields["last"] for p in packets] == ["0"] * (len(packets) - 1) + ["1"], "the last packet is not marked")
+        print(f"  {count} headers of {size} bytes: packets with {[len(p.headers) for p in packets]}")
+        for packet in packets:
+            check(len(packet.headers) <= 10, "a packet has", len(packet.headers), "headers")
+            check(sum(len(n) + len(v) + 4 for n, v in packet.headers) + 8 <= MAX_PIECE, "a packet is too large")
+
+def a_location_without_a_tag():
+    setup = Setup(configuration(location="waf_observer on;"))
+    for i in range(5):
+        check(setup.nginx.try_status(f"/untagged/{i}") == 200, "there is no answer")
+    for session in setup.peer.finished("/untagged/", 5):
+        check(kinds(session) == WITHOUT_BODY, "the kinds are", kinds(session))
+        check(session[0].fields["tag"] == "", "the tag is", session[0].fields["tag"])
+
 CASES = [
     without_directives_nothing_is_opened, a_get_is_start_headers_end_answer_done, a_post_has_its_body,
     a_blocked_request_has_verdict_2_and_the_id_of_the_block_page, only_the_blocked_request_has_an_id,
@@ -931,6 +1182,9 @@ CASES = [
     counters_arrive_after_a_full_ring, a_block_of_the_response_has_flag_8, only_workers_connect,
     waf_observer_off_in_a_location, wrong_directives_are_refused, answers_do_not_change,
     a_stopped_reader_does_not_block, a_cancelled_thread_leaves_the_ring_usable, reload_and_kill, http2_and_slow_body,
+    large_buffers_arrive_in_pieces, the_last_piece_is_examined, an_answer_between_two_pieces_ends_the_examination,
+    large_response_buffers_arrive_in_pieces, many_small_buffers_arrive_once,
+    a_run_of_buffers_leaves_half_of_the_queue, many_headers_arrive_in_packets, a_location_without_a_tag,
 ]
 runs = []
 for case in CASES:

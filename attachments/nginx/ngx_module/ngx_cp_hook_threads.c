@@ -106,6 +106,7 @@ init_thread_ctx(
     ctx->should_return_next_filter = 0;
     ctx->chain_part_number = 0;
     ctx->chain = chain;
+    ctx->chain_offset = 0;
     ctx->modifications = NULL;
     ctx->filter_mode = SYNC_FILTER;
 }
@@ -258,16 +259,17 @@ ngx_http_cp_req_body_filter_thread(void *_ctx)
     ngx_int_t is_last_part;
     ngx_int_t send_body_result;
     ngx_uint_t num_messages_sent = 0;
-    ngx_int_t part_count = 0;
+    ngx_int_t part_number = ctx->chain_part_number;
 
     send_body_result = ngx_http_cp_body_sender(
         ctx->chain,
         REQUEST_BODY,
         session_data_p,
-        &part_count,
+        &part_number,
         &is_last_part,
         &num_messages_sent,
         &ctx->chain,
+        &ctx->chain_offset,
         ctx->filter_mode
     );
 
@@ -283,6 +285,7 @@ ngx_http_cp_req_body_filter_thread(void *_ctx)
         }
         THREAD_CTX_RETURN(NGX_HTTP_FORBIDDEN);
     }
+    ctx->chain_part_number = part_number;
         session_data_p->remaining_messages_to_reply += num_messages_sent;
 
     // Fetch nano services' results.
@@ -495,6 +498,7 @@ ngx_http_cp_res_body_filter_thread(void *_ctx)
         &is_last_response_part,
         &num_messages_sent,
         &ctx->chain,
+        &ctx->chain_offset,
         ctx->filter_mode
     );
 
