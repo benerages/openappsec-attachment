@@ -115,6 +115,16 @@ ASAN_DIR = os.path.join(os.getcwd(), "asan-reports-" + LABEL.rsplit("-", 1)[1])
 if IS_ASAN:
     os.mkdir(ASAN_DIR)
     os.chmod(ASAN_DIR, 0o777)
+
+def report_options():
+    """Each container has a folder for its reports, because their names have only the number of the process"""
+    if not IS_ASAN:
+        return []
+    folder = os.path.join(ASAN_DIR, str(len(os.listdir(ASAN_DIR))))
+    os.mkdir(folder)
+    os.chmod(folder, 0o777)
+    return ["-v", f"{folder}:/asan"]
+
 # AddressSanitizer needs more memory
 NGINX_MEMORY = "4g" if IS_ASAN else "1g"
 
@@ -318,10 +328,9 @@ class Nginx(Container):
         with open(path, "w") as file:
             file.write(conf)
         os.chmod(path, 0o644)
-        options = ["-v", f"{ASAN_DIR}:/asan"] if IS_ASAN else []
         super().__init__(
             "nginx", image or NGINX_IMAGE, "-p", "127.0.0.1::80", "-v", f"{agent(configuration).volume}:/dev/shm",
-            "-v", f"{path}:/etc/nginx/nginx.conf:ro", "-v", f"{folder}:/observer", *options, memory=NGINX_MEMORY)
+            "-v", f"{path}:/etc/nginx/nginx.conf:ro", "-v", f"{folder}:/observer", *report_options(), memory=NGINX_MEMORY)
         address = until(30, "nginx starts", lambda: docker("port", self.name, "80", fails=True).stdout)
         self.port = int(address.split("\n")[0].rsplit(":", 1)[1])
         until(30, "nginx answers", lambda: self.try_status("/"))
@@ -374,7 +383,8 @@ class Nginx(Container):
         for worker in self.workers():
             links = docker("exec", "--privileged", self.name, "sh", "-c",
                            f"for f in /proc/{worker}/fd/*; do readlink $f; done").stdout.split("\n")
-            result.append(collections.Counter(re.sub(r"[0-9a-f]{12}|[0-9]+", "N", link) for link in links if link))
+            links = [link for link in links if link and not link.startswith("/asan/")]
+            result.append(collections.Counter(re.sub(r"[0-9a-f]{12}|[0-9]+", "N", link) for link in links))
         return result
 
 class Setup:
@@ -653,9 +663,8 @@ def wrong_directives_are_refused():
         with open(os.path.join(folder, "nginx.conf"), "w") as file:
             file.write(conf)
         os.chmod(os.path.join(folder, "nginx.conf"), 0o644)
-        options = ["-v", f"{ASAN_DIR}:/asan"] if IS_ASAN else []
         return docker("run", "--rm", "--label", LABEL, "--memory", NGINX_MEMORY, "--tmpfs", "/tmp", "--entrypoint", "nginx",
-                      *options, "-v", f"{folder}/nginx.conf:/etc/nginx/nginx.conf:ro", NGINX_IMAGE, "-t", fails=True)
+                      *report_options(), "-v", f"{folder}/nginx.conf:/etc/nginx/nginx.conf:ro", NGINX_IMAGE, "-t", fails=True)
     path = lambda size: "waf_observer_socket /" + "a" * (size - 1) + ";"
     for name, conf, accepted in (
         ("107 bytes", configuration(http=path(107)), True),
@@ -965,8 +974,11 @@ for name, function, arguments in runs:
 if IS_ASAN:
     reports = 0
     named = 0
-    for path in os.listdir(ASAN_DIR):
-        with open(os.path.join(ASAN_DIR, path), errors="replace") as file:
+    # The reports belong to the users of the containers
+    docker("run", "--rm", "--label", LABEL, "--memory", "256m", "-v", f"{ASAN_DIR}:/asan", "--entrypoint", "chown", NGINX_IMAGE,
+           "-R", f"{os.getuid()}:{os.getgid()}", "/asan")
+    for path in (os.path.join(folder, name) for folder, _, names in os.walk(ASAN_DIR) for name in names):
+        with open(path, errors="replace") as file:
             for report in re.split(r"^=+$", file.read(), flags=re.M):
                 reports += "AddressSanitizer" in report
                 named += "AddressSanitizer" in report and "observer" in report
