@@ -77,7 +77,7 @@ end_connection(const char *reason)
     void *memory = peer.memory;
     int state;
 
-    // Without this, a thread that ends in close() could leave the descriptor open
+    // These steps belong together, so the thread is not ended between them
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
     if (peer.number != 0) peer.end_reason = reason;
     peer.number = 0;
