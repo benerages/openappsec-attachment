@@ -9,7 +9,7 @@ RUN set -eux; apt-get update; apt-get install -y --no-install-recommends libasan
 FROM base AS build
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends build-essential ca-certificates cmake dos2unix gnupg gpgv pkgconf wget \
+    apt-get install -y --no-install-recommends build-essential ca-certificates cmake dos2unix git gnupg gpgv pkgconf python3 wget \
         libbrotli-dev libpcre2-dev libssl-dev zlib1g-dev
 
 # The nginx source, signed by one of the developers, as in docker/nginx/Dockerfile
