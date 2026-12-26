@@ -1,0 +1,47 @@
+# Part of the fork benerages/openappsec-attachment. Licensed under the Apache License, Version 2.0.
+#
+# nginx and the module with AddressSanitizer, only for tests. The reports are in /asan.
+#   docker build -f attachments/nginx/ngx_module/tests/observer/Dockerfile.asan -t observer-asan .
+# This is the Debian image of nginx, because the gcc of Alpine has no library for AddressSanitizer.
+FROM docker.io/library/nginx:stable AS base
+RUN apt-get update; apt-get install -y --no-install-recommends libasan8; rm -rf /var/lib/apt/lists/*
+
+FROM base AS build
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends build-essential ca-certificates cmake dos2unix gnupg pkgconf wget \
+        libbrotli-dev libpcre2-dev libssl-dev zlib1g-dev
+
+# The nginx source, signed by one of the developers, as in docker/nginx/Dockerfile
+RUN set -eux; \
+    mkdir /src; cd /src; version="$(nginx -v 2>&1 | sed 's#.*/##')"; \
+    wget -q "https://nginx.org/download/nginx-$version.tar.gz" "https://nginx.org/download/nginx-$version.tar.gz.asc"; \
+    for key in arut pluknet thresh sai; do \
+        wget -qO- "https://nginx.org/keys/${key}.key" | gpg --dearmor >> nginx-keys.gpg; \
+    done; \
+    gpgv --status-fd 1 --keyring /src/nginx-keys.gpg \
+        "nginx-$version.tar.gz.asc" "nginx-$version.tar.gz" > /tmp/signature; \
+    grep -E '^\[GNUPG:\] VALIDSIG .* (43387825DDB1BB97EC36BA5D007C8D7C15D87369|D6786CE303D9A9022998DC6CC8464D549AF75C0A|13C82A63B603576156E30A4EA0EA981B66B0D967|AC50DD4E7CD5D51FD00D1F4C4DB15B66AA75322B)$' /tmp/signature
+
+COPY . /src/attachment
+
+# Both nginx and CMake take the compiler with its options from CC and CXX
+ENV SANITIZE="-fsanitize=address -fsanitize-recover=address -fno-omit-frame-pointer"
+RUN --network=none set -eux; \
+    export CC="gcc $SANITIZE" CXX="g++ $SANITIZE" ASAN_OPTIONS=detect_leaks=0 NGINX_SOURCE_DIR=/src; \
+    cd /src/attachment; \
+    nginx -V > /tmp/nginx.ver 2>&1; \
+    ./attachments/nginx/ngx_module/nginx_version_configuration.sh --conf /tmp/nginx.ver /build_out; \
+    cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_INSTALL_PREFIX=/build_out .; \
+    make -j"$(nproc)" install; \
+    mkdir -p /out/lib /out/modules; \
+    cp /build_out/lib/*.so /out/lib/; \
+    mv /out/lib/libngx_module.so /out/modules/ngx_cp_attachment_module.so; \
+    cp /build_out/nginx-src/objs/nginx /out/nginx
+
+FROM base
+RUN mkdir -m 1777 /asan
+COPY --from=build /out/lib/ /usr/lib/
+COPY --from=build /out/modules/ /usr/lib/nginx/modules/
+COPY --from=build /out/nginx /usr/sbin/nginx
+ENV ASAN_OPTIONS=halt_on_error=0:log_path=/asan/report

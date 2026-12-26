@@ -37,6 +37,7 @@
 #include "ngx_cp_hook_threads.h"
 #include "ngx_cp_failing_state.h"
 #include "ngx_cp_metric.h"
+#include "ngx_cp_observer.h"
 #include "ngx_cp_thread.h"
 #include "ngx_cp_hooks.h"
 #ifdef NGINX_ASYNC_SUPPORTED
@@ -558,6 +559,7 @@ ngx_http_cp_req_header_handler_sync(ngx_http_request_t *request)
     write_dbg(DBG_LEVEL_DEBUG, "Request headers received");
 
     if (is_in_transparent_mode()) {
+        ngx_cp_observer_transparent(request);
         updateMetricField(TRANSPARENTS_COUNT, 1);
         return fail_mode_verdict == NGX_OK ? NGX_DECLINED : NGX_ERROR;
     }
@@ -583,6 +585,8 @@ ngx_http_cp_req_header_handler_sync(ngx_http_request_t *request)
         write_dbg(DBG_LEVEL_WARNING, "Async mode detected in sync filter - passing through");
         return NGX_DECLINED;
     }
+
+    ngx_cp_observer_begin(request, session_data_p);
 
     init_thread_ctx(&ctx, request, session_data_p, NULL);
     ctx.waf_tag = conf->waf_tag;

@@ -14,6 +14,8 @@ load_module /usr/lib/nginx/modules/ngx_http_brotli_filter_module.so;
 load_module /usr/lib/nginx/modules/ngx_http_brotli_static_module.so;
 ```
 
+Two directives give copies of the requests, and the answers of the agent to them, to a new agent that runs beside this one: `waf_observer_socket PATH;` in `http` names its socket, and `waf_observer on;` in `http`, `server` or `location` chooses the requests. The new agent changes no answer to a client, and nginx does not wait for it. Both directives are off by default.
+
 Changes to upstream:
 
 - `docker/nginx/Dockerfile` and `.github/`: build, a test with a real attack, and the image.
@@ -21,6 +23,7 @@ Changes to upstream:
 - `attachments/nginx/ngx_module/ngx_cp_custom_response.c`, `ngx_cp_hooks.c`: when the agent rejects the response of the server by its headers, as with `open-redirect`, the client gets the response of the policy, and nginx ends the request itself.
 - `attachments/nginx/ngx_module/ngx_cp_utils.c`, `ngx_cp_custom_response.c`: the block page is built in the memory of its request, and a blocked `HEAD` request gets no body.
 - `attachments/nginx/ngx_module/ngx_cp_initializer.c`: messages from the time before the worker processes start go to the error output, not to the standard input, and only from the level "info" on. Before, `nginx -t` could hang if its input was a pipe.
+- `attachments/nginx/ngx_module/ngx_cp_observer.c`, `ngx_cp_observer_ring.c`: the copies for the new agent.
 - `attachments/nginx/ngx_module/nginx_version_configuration.sh`: checks the certificate when it downloads nginx, and can use a source that is already there (`NGINX_SOURCE_DIR`).
 
 ---
