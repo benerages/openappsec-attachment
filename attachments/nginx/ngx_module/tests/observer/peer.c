@@ -120,6 +120,21 @@ print_field(const char *name)
     print_text((uint32_t)number(2));
 }
 
+/// CRC-32 of the rest of the message, as zlib.crc32 of Python.
+static uint32_t
+rest_crc(void)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    uint32_t i;
+    unsigned int bit;
+
+    for (i = message_at; i < message_length; i++) {
+        crc ^= message[i];
+        for (bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
 static uint32_t
 flag(void)
 {
@@ -187,7 +202,7 @@ print_message(const Connection *connection)
             value = flag();
             printf(" last=%u", value);
             print_number("number", 1);
-            printf(" length=%u", message_length - message_at);
+            printf(" length=%u crc=%u", message_length - message_at, rest_crc());
             message_at = message_length;
             break;
         }

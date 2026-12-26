@@ -106,6 +106,7 @@ init_thread_ctx(
     ctx->should_return_next_filter = 0;
     ctx->chain_part_number = 0;
     ctx->chain = chain;
+    ctx->chain_offset = 0;
     ctx->modifications = NULL;
     ctx->filter_mode = SYNC_FILTER;
 }
@@ -268,6 +269,7 @@ ngx_http_cp_req_body_filter_thread(void *_ctx)
         &is_last_part,
         &num_messages_sent,
         &ctx->chain,
+        &ctx->chain_offset,
         ctx->filter_mode
     );
 
@@ -495,6 +497,7 @@ ngx_http_cp_res_body_filter_thread(void *_ctx)
         &is_last_response_part,
         &num_messages_sent,
         &ctx->chain,
+        &ctx->chain_offset,
         ctx->filter_mode
     );
 

@@ -795,8 +795,9 @@ ngx_http_cp_req_body_filter_sync(ngx_http_request_t *request, ngx_chain_t *reque
     init_thread_ctx(&ctx, request, session_data_p, request_body_chain);
 
     write_dbg(DBG_LEVEL_DEBUG, "spawn ngx_http_cp_req_body_filter_thread");
-    // Open threads while unprocessed chain elements still exist, up to num of elements in the chain iterations
-    for (chain_elem = ctx.chain; chain_elem != NULL && ctx.chain; chain_elem = chain_elem->next) {
+    // Open threads while unprocessed chain elements still exist. Each thread sends at least one piece or fails.
+    while (ctx.chain) {
+        chain_elem = ctx.chain;
         // Notify if zero-size buf is marked as "memory". This should never happen but if it does we want to know.
         if (chain_elem->buf && chain_elem->buf->pos &&
             (chain_elem->buf->last - chain_elem->buf->pos == 0) && chain_elem->buf->memory == 1) {
@@ -907,18 +908,14 @@ ngx_http_cp_req_body_filter_sync(ngx_http_request_t *request, ngx_chain_t *reque
             session_data_p->verdict = fail_mode_verdict == NGX_OK ? TRAFFIC_VERDICT_ACCEPT : TRAFFIC_VERDICT_DROP;
             return ngx_http_next_request_body_filter(request, request_body_chain);
         }
-    }
 
-    if (ctx.chain) {
-        session_data_p->verdict = fail_mode_verdict == NGX_OK ? TRAFFIC_VERDICT_ACCEPT : TRAFFIC_VERDICT_DROP;
-        write_dbg(
-            DBG_LEVEL_WARNING,
-            "Could not complete inspection of all body chain elements, returning default fail mode verdict. "
-            "Session id: %d, verdict: %s",
-            session_data_p->session_id,
-            session_data_p->verdict == TRAFFIC_VERDICT_ACCEPT ? "accept" : "drop"
-        );
-        return fail_mode_verdict == NGX_OK ? ngx_http_next_request_body_filter(request, request_body_chain) : NGX_HTTP_FORBIDDEN;
+        if (ctx.chain && session_data_p->verdict != TRAFFIC_VERDICT_INSPECT) {
+            // The nano service has given its final verdict and expects no further piece.
+            if (session_data_p->verdict == TRAFFIC_VERDICT_CUSTOM_RESPONSE) {
+                return ngx_http_cp_finalize_custom_response_request(request);
+            }
+            break;
+        }
     }
 
     final_res = ctx.res;
@@ -1501,8 +1498,9 @@ ngx_http_cp_res_body_filter_core(ngx_http_request_t *request, ngx_chain_t *body_
     ctx.filter_mode = (filter_mode == ASYNC_FILTER) ? ASYNC_FILTER : SYNC_FILTER;
 
     write_dbg(DBG_LEVEL_DEBUG, "spawn ngx_http_cp_res_body_filter_thread");
-    // Open threads while unprocessed chain elements still exist, up to num of elements in the chain iterations
-    for (chain_elem = ctx.chain; chain_elem != NULL && ctx.chain; chain_elem = chain_elem->next) {
+    // Open threads while unprocessed chain elements still exist. Each thread sends at least one piece or fails.
+    while (ctx.chain) {
+        chain_elem = ctx.chain;
         // Notify if zero-size buf is marked as "memory". This should never happen but if it does we want to know.
         if (chain_elem->buf && chain_elem->buf->pos &&
             (chain_elem->buf->last - chain_elem->buf->pos == 0) && chain_elem->buf->memory == 1) {
@@ -1561,23 +1559,13 @@ ngx_http_cp_res_body_filter_core(ngx_http_request_t *request, ngx_chain_t *body_
             fini_cp_session_data(session_data_p);
             return ngx_http_next_response_body_filter(request, body_chain);
         }
-        ctx.chain_part_number++;
-    }
+        if (ctx.chain_offset == 0) ctx.chain_part_number++;
 
-    if (ctx.chain) {
-        session_data_p->verdict = fail_mode_verdict == NGX_OK ? TRAFFIC_VERDICT_ACCEPT : TRAFFIC_VERDICT_DROP;
-        fini_cp_session_data(session_data_p);
-        write_dbg(
-            DBG_LEVEL_WARNING,
-            "Could not complete inspection of all body chain elements, returning default fail mode verdict. "
-            "Session id: %d, verdict: %s",
-            session_data_p->session_id,
-            session_data_p->verdict == TRAFFIC_VERDICT_ACCEPT ? "accept" : "drop"
-        );
-        if (fail_mode_verdict == NGX_OK) {
-            return ngx_http_next_response_body_filter(request, body_chain);
-        }
-        return ngx_http_filter_finalize_request(request, &ngx_http_cp_attachment_module, NGX_HTTP_FORBIDDEN);
+        // Without an answer about one piece, the other pieces of this buffer are not sent.
+        if (ctx.res != NGX_OK && ctx.chain_offset != 0) break;
+
+        // After its final verdict, the nano service expects no further piece.
+        if (session_data_p->verdict != TRAFFIC_VERDICT_INSPECT) break;
     }
 
     final_res = ctx.res;

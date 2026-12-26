@@ -205,7 +205,7 @@ handle_inspection_failure(int weight, ngx_int_t fail_mode_verdict, ngx_http_cp_s
 
     activate_transparent_mode();
 
-    if (current_fail_state < failed_sessions_monitor_length) {
+    if (current_fail_state + 1 < failed_sessions_monitor_length) {
         // Setting new transparent interval.
         current_fail_state++;
 
@@ -215,14 +215,12 @@ handle_inspection_failure(int weight, ngx_int_t fail_mode_verdict, ngx_http_cp_s
             failed_sessions_monitor[current_fail_state].transparent_period_sec
         );
     } else {
-        // Reached impossible fail state, setting highest level of state.
+        // The last interval is used again.
         write_dbg(
-            DBG_LEVEL_WARNING,
-            "Reached impossible fail state - Setting highest level instead. Current fail state: %u, New fail state: %u",
-            current_fail_state,
-            failed_sessions_monitor_length - 1
+            DBG_LEVEL_DEBUG,
+            "Keeping the longest transparent interval: %u seconds",
+            failed_sessions_monitor[current_fail_state].transparent_period_sec
         );
-        current_fail_state = failed_sessions_monitor_length - 1;
     }
 }
 
