@@ -25,7 +25,7 @@ void ngx_cp_observer_answer(uint32_t session_id, ServiceVerdict verdict, uint32_
 void ngx_cp_observer_transparent(ngx_http_request_t *request);  /* counts, if the location is observed and inspected */
 ```
 
-From task 5: `observer_ring_init`, `observer_ring_write`, `observer_hello`, `observer_check_answer`, `ObserverCounters`, `observer_answer_record`, `observer_done_record`, `observer_counters_record`, `OBSERVER_BYTES` = 2,101,330, `OBSERVER_SEGMENTS` = 512, `OBSERVER_MAX_RECORD` = 65,532.
+From task 5: `observer_ring_init`, `observer_ring_write`, `observer_hello`, `observer_check_answer`, `ObserverCounters`, `observer_answer_record`, `observer_done_record`, `observer_counters_record`, `OBSERVER_BYTES` = 2,101,330, `OBSERVER_SEGMENTS` = 512, `OBSERVER_MAX_RECORD` = 65,532. `ngx_cp_observer_send` gets `char **fragments`, and C needs a cast there: `observer_ring_write(&ring, (const char *const *)fragments, sizes, count)`.
 
 Directives:
 - `waf_observer_socket PATH;` only in `http`, no default. An absolute path of at most 107 bytes. Anything else, and a second one, is an error of the configuration. With `NGINX_ASYNC_SUPPORTED` the directive is an error too. No image is built with that, so check this branch by reading.
