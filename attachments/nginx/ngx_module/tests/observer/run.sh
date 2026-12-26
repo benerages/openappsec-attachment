@@ -579,19 +579,19 @@ def a_request_without_an_agent_is_counted():
     check(not setup.peer.sessions("/no-agent/"), "a session has messages")
 
 def a_request_over_the_limit_is_counted():
-    # The limit also counts the requests that wait for the agent, so it can already be reached before
+    # The requests until the agent answers count too, so there is one per second, and the limit is reached afterwards
     setup = Setup(agent="limited", wait=False)
-    registered = lambda: "successfully registered" in setup.nginx.read() or setup.nginx.try_status("/") == 0
-    for i in range(60):
-        check(setup.nginx.try_status(f"/early/{i}") == 200, "there is no answer")
-        if registered():
-            break
+    def registered():
         time.sleep(1)
+        answered = setup.nginx.try_status("/early") == 200
+        return answered and "successfully registered" in setup.nginx.read()
+    until(120, "nginx has registered and the agent answers", registered)
     for i in range(60):
-        setup.nginx.try_status(f"/limit/{i}")
-    counters = setup.peer.right_counters(12, lambda c: c["unsent"] >= 20)
-    print(" ", counters, len(setup.peer.sessions("/limit/")), "of 60 sessions have messages")
-    check(len(setup.peer.sessions("/limit/")) < 60, "there is no limit")
+        check(setup.nginx.try_status(f"/limit/{i}") == 200, "there is no answer")
+    counters = setup.peer.right_counters(12, lambda c: c["sessions"] >= 60 and c["unsent"] >= 30)
+    sent = len(setup.peer.sessions("/limit/"))
+    print(" ", counters, sent, "of 60 sessions have messages")
+    check(sent <= 30 and counters["unsent"] >= 30, "there is no limit")
 
 def counters_arrive_after_a_full_ring():
     setup = Setup()
