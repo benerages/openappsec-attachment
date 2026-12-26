@@ -155,6 +155,83 @@ jobs:
             ring_test.c ../../ngx_cp_observer_ring.c -o ring_test -pthread
           setarch -R ./ring_test  # ThreadSanitizer needs addresses that are not random
 
+  # Copies of the requests for oas-agent: the module with the C++ agent and with a peer that reads the ring.
+  observer:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: messages
+            cases: >-
+              without_directives_nothing_is_opened a_get_is_start_headers_end_answer_done a_post_has_its_body
+              a_blocked_request_has_verdict_2_and_the_id_of_the_block_page only_the_blocked_request_has_an_id
+              internal_redirect_gives_two_sessions a_block_of_the_response_has_flag_8 http2_and_slow_body
+          - name: connection
+            cases: >-
+              a_request_without_an_agent_is_counted a_request_over_the_limit_is_counted
+              counters_arrive_after_a_full_ring only_workers_connect waf_observer_off_in_a_location
+              wrong_directives_are_refused a_stopped_reader_does_not_block
+              a_cancelled_thread_leaves_the_ring_usable reload_and_kill
+          - name: answers
+            cases: answers_do_not_change
+    name: observer (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker logout
+      - run: docker build -f docker/nginx/Dockerfile -t image .
+      - name: Run the cases
+        env:
+          CASES: ${{ matrix.cases }}
+        run: |
+          read -ra cases <<< "$CASES"
+          attachments/nginx/ngx_module/tests/observer/run.sh ghcr.io/benerages/openappsec-agent:1.1.38-8 image "${cases[@]}"
+
+  # There is no C++ agent for ARM, so these are the cases without one: the directives and the connection.
+  observer-arm:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker logout
+      - run: docker build -f docker/nginx/Dockerfile -t image .
+      - name: Run the cases
+        run: |
+          attachments/nginx/ngx_module/tests/observer/run.sh none image \
+            wrong_directives_are_refused only_workers_connect a_request_without_an_agent_is_counted
+
+  # Only that it builds and starts. The run with all cases is made elsewhere.
+  observer-asan:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker logout
+      - run: docker build -f attachments/nginx/ngx_module/tests/observer/Dockerfile.asan -t image .
+      - name: nginx reads the directives
+        run: |
+          {
+            echo "load_module /usr/lib/nginx/modules/ngx_cp_attachment_module.so;"
+            echo "events {} http { waf_observer_socket /observer/socket; waf_observer on; }"
+          } > nginx.conf
+          docker run --rm --memory 4g --tmpfs /tmp -v "$PWD/nginx.conf:/etc/nginx/nginx.conf:ro" --entrypoint nginx image -t
+
   # A job of its own: only this one may write packages, and it runs nothing from the image.
   publish:
     needs: [plan, image]

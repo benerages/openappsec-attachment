@@ -1,0 +1,994 @@
+#!/bin/bash
+# Part of the fork benerages/openappsec-attachment. Licensed under the Apache License, Version 2.0.
+#
+# The nginx module with the C++ agent, and peer.c in place of oas-agent.
+#   run.sh <agent image> <nginx image> [case...]
+# Without names, all cases run. answers_do_not_change:MODE is one mode of the peer. Each case has a new nginx and a new peer. With the image of Dockerfile.asan, the
+# reports of AddressSanitizer that name the observer are counted at the end, and their folder is kept.
+set -euo pipefail
+[ $# -ge 2 ] || { echo "usage: run.sh <agent image> <nginx image> [case...]"; exit 2; }
+here=$(cd "$(dirname "$0")" && pwd)
+label=observer-test-$$
+dir=$(mktemp -d)
+clean() {
+  containers=$(docker ps -aq --filter "label=$label")
+  if [ -n "$containers" ]; then
+    # shellcheck disable=SC2086
+    docker rm -f -v $containers >/dev/null 2>&1 || true
+  fi
+  sleep 1
+  volumes=$(docker volume ls -q --filter "label=$label")
+  # shellcheck disable=SC2086
+  [ -z "$volumes" ] || docker volume rm -f $volumes >/dev/null 2>&1 || true
+  docker network rm "$label" >/dev/null 2>&1 || true
+  rm -rf "$dir"
+}
+trap clean EXIT
+trap 'exit 1' INT TERM
+
+cc -std=c11 -Wall -Wextra -Werror -O2 -static "$here/peer.c" "$here/../../ngx_cp_observer_ring.c" -o "$dir/peer"
+docker network create --label "$label" "$label" >/dev/null
+
+cat > "$dir/driver.py" <<'EOF2'
+import collections, json, os, re, socket, struct, subprocess, sys, threading, time
+
+DIR, LABEL, AGENT_IMAGE, NGINX_IMAGE = sys.argv[1:5]
+WANTED = sys.argv[5:]
+PUBLISHED_IMAGE = "ghcr.io/benerages/openappsec-nginx:latest"
+STORAGE_IMAGE = "ghcr.io/benerages/openappsec-smartsync-shared-files:1.1.38-3"
+SMARTSYNC_IMAGE = "ghcr.io/benerages/openappsec-smartsync:1.1.38-4"
+
+ATTACK = "/search?id=1'%20OR%201=1--"
+ANSWERED, LOST, INSPECTED, BLOCKED_RESPONSE, INTERNAL, WAITED = 1, 2, 4, 8, 16, 32
+START, HEADERS, BODY, END, ANSWER, DONE, COUNTERS = "0", "1", "2", "3", "8001", "8002", "8003"
+WITHOUT_BODY = [START, HEADERS, END, ANSWER, DONE]
+FINAL = ("0", "1")
+
+POLICY = """
+policies:
+  default: {mode: prevent-learn, practices: [webapp], triggers: [log], custom-response: page}
+  specific-rules:
+    - {host: "code.example.com", mode: prevent-learn, practices: [webapp], triggers: [log], custom-response: code}
+    - {host: "redirect.example.com", mode: prevent-learn, practices: [redirects], triggers: [log], custom-response: page}
+practices:
+  - name: webapp
+    web-attacks: {minimum-confidence: high, override-mode: prevent-learn}
+  - name: redirects
+    web-attacks: {minimum-confidence: high, override-mode: prevent-learn, protections: {open-redirect: prevent}}
+log-triggers:
+  - name: log
+    appsec-logging: {detect-events: true, prevent-events: true, all-web-requests: false}
+    log-destination: {cloud: false, stdout: {format: json}}
+custom-responses:
+  - {name: page, mode: block-page, http-response-code: 406, message-title: Own title, message-body: Own body}
+  - {name: code, mode: response-code-only, http-response-code: 403}
+"""
+
+def value(content):
+    return [{"value": content}]
+
+def handler_configuration(**manager):
+    return json.dumps({
+        "Logging": {
+            "Fog Log URI": value("/api/v1/agents/events/bulk"),
+            "Log file name": value("/var/log/nano_agent/cp-nano-http-transaction-handler.log"),
+            "NanoService": value("Linux nano agent HTTP Transaction Handler service")},
+        "connection": {
+            "Nano service API Port Range start": value(12000), "Nano service API Port Range end": value(13000)},
+        "message": {"Connection timeout": value(10000000)},
+        "HTTP manager": {"Container mode": value(True), **{k.replace("_", " "): value(v) for k, v in manager.items()}}})
+
+# In the first one the module waits for each verdict. None is the default of the agent.
+CONFIGURATIONS = {
+    "waiting": handler_configuration(
+        NGINX_inspection_mode=1, NGINX_request_processing_timeout_msec=60000),
+    "default": None,
+    "limited": handler_configuration(
+        NGINX_inspection_mode=1, NGINX_request_processing_timeout_msec=60000, Max_Sessions_Per_Minute=30),
+}
+
+class Failure(Exception):
+    pass
+
+def check(condition, *what):
+    if not condition:
+        raise Failure(" ".join(str(w) for w in what))
+
+def until(seconds, what, function):
+    """Wait until the function gives something true, and return it"""
+    end = time.monotonic() + seconds
+    while True:
+        result = function()
+        if result:
+            return result
+        check(time.monotonic() < end, "not within", seconds, "s:", what)
+        time.sleep(0.1)
+
+def docker(*arguments, fails=False, timeout=120):
+    result = subprocess.run(["docker", *arguments], capture_output=True, text=True, timeout=timeout)
+    if not fails:
+        check(result.returncode == 0, "docker", *arguments, "\n", result.stderr)
+    return result
+
+IS_ASAN = "ASAN_OPTIONS" in docker("image", "inspect", NGINX_IMAGE, "--format", "{{json .Config.Env}}").stdout
+ASAN_DIR = os.path.join(os.getcwd(), "asan-reports-" + LABEL.rsplit("-", 1)[1])
+if IS_ASAN:
+    os.mkdir(ASAN_DIR)
+    os.chmod(ASAN_DIR, 0o777)
+
+def report_options():
+    """Each container has a folder for its reports, because their names have only the number of the process"""
+    if not IS_ASAN:
+        return []
+    folder = os.path.join(ASAN_DIR, str(len(os.listdir(ASAN_DIR))))
+    os.mkdir(folder)
+    os.chmod(folder, 0o777)
+    # Without suppress_equal_pcs=0 a process writes only the first report for each place in the code, and all calls of
+    # memcpy are the same place
+    return ["-v", f"{folder}:/asan", "-e", "ASAN_OPTIONS=halt_on_error=0:suppress_equal_pcs=0:log_path=/asan/report"]
+
+# AddressSanitizer needs more memory
+NGINX_MEMORY = "4g" if IS_ASAN else "1g"
+
+class Container:
+    count = 0
+
+    def __init__(self, role, image, *options, command=(), memory="1g"):
+        Container.count += 1
+        self.name = f"{LABEL}-{Container.count}-{role}"
+        self.log = os.path.join(DIR, self.name)
+        with open(self.log + ".out", "wb") as out, open(self.log + ".err", "wb") as err:
+            self.process = subprocess.Popen(
+                ["docker", "run", "--rm", "--init=false", "--name", self.name, "--label", LABEL, "--network", LABEL,
+                 "--memory", memory, "--tmpfs", "/tmp:exec", *options, image, *command],
+                stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+
+    def running(self):
+        return self.process.poll() is None
+
+    def read(self, kind="err"):
+        with open(f"{self.log}.{kind}", errors="replace") as file:
+            return file.read()
+
+    def signal(self, name):
+        docker("kill", "--signal", name, self.name)
+
+    def remove(self):
+        if self.running():
+            docker("rm", "-f", "-v", self.name, fails=True)
+            self.process.wait(60)
+
+class Agent:
+    """The C++ agent with one of the configurations, and the /dev/shm that it shares with nginx"""
+    def __init__(self, configuration):
+        self.volume = f"{LABEL}-shm-{configuration or 'none'}"
+        docker("volume", "create", "--label", LABEL, "--driver", "local", "--opt", "type=tmpfs",
+               "--opt", "device=tmpfs", "--opt", "o=size=1g,mode=1777", self.volume)
+        self.container = None
+        if configuration is None:
+            return
+        policy = os.path.join(DIR, "policy")
+        os.makedirs(policy, exist_ok=True)
+        with open(os.path.join(policy, "local_policy.yaml"), "w") as file:
+            file.write(POLICY)
+        options = ["-e", "autoPolicyLoad=true", "-e", "registered_server=NGINX", "-e", "SHARED_STORAGE_HOST=storage",
+                   "-e", "LEARNING_HOST=smartsync", "-e", "TUNING_HOST=storage",
+                   "-v", f"{self.volume}:/dev/shm", "-v", f"{policy}:/ext/appsec"]
+        if CONFIGURATIONS[configuration]:
+            path = os.path.join(DIR, configuration + ".json")
+            with open(path, "w") as file:
+                file.write(CONFIGURATIONS[configuration])
+            options += ["-v", f"{path}:/etc/cp/conf/cp-nano-http-transaction-handler-conf.json"]
+        self.container = Container(
+            "agent", AGENT_IMAGE, *options, command=["/cp-nano-agent", "--standalone"], memory="6g")
+        until(120, "the agent starts", lambda: docker(
+            "exec", self.container.name, "test", "-S", "/dev/shm/check-point/cp-nano-attachment-registration",
+            fails=True).returncode == 0)
+
+def pull(image):
+    """Not within the time that a container has to start"""
+    if docker("image", "inspect", image, fails=True).returncode != 0:
+        docker("pull", "-q", image, timeout=600)
+
+agents = {}
+
+def agent(configuration):
+    if configuration not in agents:
+        if configuration is not None and None not in helpers:
+            for image in (AGENT_IMAGE, STORAGE_IMAGE, SMARTSYNC_IMAGE):
+                pull(image)
+            helpers[None] = [
+                Container("storage", STORAGE_IMAGE, "--user", "root", "--tmpfs", "/db", "--network-alias", "storage"),
+                Container("smartsync", SMARTSYNC_IMAGE, "-e", "SHARED_STORAGE_HOST=storage",
+                          "--network-alias", "smartsync")]
+        try:
+            agents[configuration] = Agent(configuration)
+        except Failure as failure:
+            agents[configuration] = failure
+    if isinstance(agents[configuration], Failure):
+        raise agents[configuration]
+    return agents[configuration]
+
+helpers = {}
+
+# ---------------------------------------------------------------- peer
+
+Message = collections.namedtuple("Message", "connection session kind fields headers")
+
+class Peer(Container):
+    def __init__(self, folder, mode="read"):
+        self.mode = mode
+        super().__init__("peer", NGINX_IMAGE, "-v", f"{DIR}/peer:/peer:ro", "-v", f"{folder}:/observer",
+                         "--entrypoint", "/peer", command=[mode, "/observer/socket"])
+        until(30, "the peer starts", lambda: "ready" in self.read())
+
+    def messages(self):
+        result = []
+        for line in self.read("out").split("\n")[:-1]:
+            connection, session, kind, *rest = line.split(" ")
+            pairs = [part.split("=", 1) for part in rest]
+            headers = [v.split(":", 1) for k, v in pairs if k == "header"]
+            result.append(Message(int(connection), int(session), kind, dict(pairs), headers))
+        return result
+
+    def sessions(self, text):
+        """The messages of each session whose URI has this text, in the order of their start"""
+        result = {}
+        for message in self.messages():
+            key = message.connection, message.session
+            if message.kind == START and text in message.fields["uri"]:
+                result[key] = []
+            if key in result:
+                result[key].append(message)
+        return list(result.values())
+
+    def finished(self, text, count):
+        """Wait until so many sessions have their done message"""
+        def ready():
+            sessions = self.sessions(text)
+            return sessions if len(sessions) >= count and all(s[-1].kind == DONE for s in sessions) else None
+        sessions = until(20, f"{count} sessions of {text} are done", ready)
+        check(len(sessions) == count, "there are", len(sessions), "sessions and not", count)
+        return sessions
+
+    def began(self):
+        """For each connection: number, worker, workers, process"""
+        return [tuple(map(int, found)) for found in
+                re.findall(r"connection (\d+) began worker=(\d+) workers=(\d+) pid=(\d+)", self.read())]
+
+    def ended(self, side):
+        return self.read().count(f"ended by {side}")
+
+    def counters(self, connection=None):
+        found = [m for m in self.messages() if m.kind == COUNTERS and connection in (None, m.connection)]
+        return {k: int(v) for k, v in found[-1].fields.items()} if found else None
+
+    def right_counters(self, seconds, condition=lambda counters: True):
+        """Wait for counters without open sessions that are as expected"""
+        def ready():
+            c = self.counters()
+            return c if c and c["sessions"] == closed(c) and condition(c) else None
+        try:
+            return until(seconds, "the counters are right", ready)
+        except Failure as failure:
+            raise Failure(f"{failure}, the last ones are {self.counters()}") from None
+
+def closed(counters):
+    return sum(counters[name] for name in ("unsent", "unobserved", "written", "dropped"))
+
+def kinds(session):
+    return [message.kind for message in session]
+
+def verdicts(session):
+    return [message.fields["verdict"] for message in session if message.kind == ANSWER]
+
+def ids(session):
+    return [message.fields["id"] for message in session if message.kind == ANSWER]
+
+def flags(session):
+    return int(session[-1].fields["flags"])
+
+# ---------------------------------------------------------------- nginx
+
+SERVER_BEHIND = """
+  server {
+    listen 127.0.0.1:81;
+    cp-nano-nginx-attachment off;
+    location / { return 200 "ok $request_method $uri\\n"; }
+    location /absent { return 404 "absent"; }
+    location /go { return 302 $arg_url; }
+    location /failing { return 503 "later"; }
+  }
+"""
+SOCKET = "waf_observer_socket /observer/socket;"
+OBSERVED = "waf_observer on; waf_tag lab;"
+BEHIND = "proxy_pass http://127.0.0.1:81;"
+
+def configuration(http=SOCKET, location=OBSERVED, more="", workers=1, server=""):
+    return f"""
+load_module /usr/lib/nginx/modules/ngx_cp_attachment_module.so;
+worker_processes {workers};
+events {{}}
+http {{
+  {http}
+  access_log off;
+  client_body_buffer_size 32k;
+  client_max_body_size 5m;
+  server {{
+    listen 80;
+    {server}
+    location / {{ {location} {BEHIND} }}
+    {more}
+  }}
+  {SERVER_BEHIND}
+}}
+"""
+
+class Nginx(Container):
+    def __init__(self, folder, conf, configuration="waiting", image=None):
+        path = os.path.join(folder, "nginx.conf")
+        with open(path, "w") as file:
+            file.write(conf)
+        os.chmod(path, 0o644)
+        super().__init__(
+            "nginx", image or NGINX_IMAGE, "-p", "127.0.0.1::80", "-v", f"{agent(configuration).volume}:/dev/shm",
+            "-v", f"{path}:/etc/nginx/nginx.conf:ro", "-v", f"{folder}:/observer", *report_options(), memory=NGINX_MEMORY)
+        address = until(30, "nginx starts", lambda: docker("port", self.name, "80", fails=True).stdout)
+        self.port = int(address.split("\n")[0].rsplit(":", 1)[1])
+        until(30, "nginx answers", lambda: self.try_status("/"))
+
+    def request(self, method, path, body=None, host="a.example.com", headers=(), seconds=30, pieces=None):
+        """One request on a new connection with a time limit: status, headers and body"""
+        end = time.monotonic() + seconds
+        head = f"{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n"
+        head += "".join(f"{name}: {content}\r\n" for name, content in headers)
+        if body is not None:
+            head += f"Content-Length: {len(body)}\r\n"
+        data = b""
+        with socket.create_connection(("127.0.0.1", self.port), seconds) as s:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            s.sendall(head.encode() + b"\r\n" + (body or b"" if pieces is None else b""))
+            for i in range(0, len(body) if pieces else 0, pieces or 1):
+                s.sendall(body[i:i + pieces])
+                time.sleep(0.002)
+            while True:
+                s.settimeout(max(0.01, end - time.monotonic()))
+                part = s.recv(65536)
+                if not part:
+                    break
+                data += part
+        check(b"\r\n\r\n" in data, "there is no answer to", method, path)
+        head, _, content = data.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        return int(lines[0].split()[1]), [tuple(line.split(": ", 1)) for line in lines[1:]], content
+
+    def try_status(self, path, host="a.example.com"):
+        try:
+            return self.request("GET", path, host=host, seconds=10)[0]
+        except (OSError, Failure):
+            return 0
+
+    def wait_for_agent(self, times=5, seconds=120):
+        """nginx lets requests through until it has registered with the agent"""
+        def blocked():
+            return all(self.try_status(path) == status for _ in range(times) for path, status in ((ATTACK, 406), ("/", 200)))
+        until(seconds, "an attack is blocked", blocked)
+
+    def workers(self):
+        processes = docker("exec", "--privileged", self.name, "sh", "-c",
+                           "for p in /proc/[0-9]*; do echo $p $(tr '\\0' ' ' < $p/cmdline); done").stdout
+        return re.findall(r"/proc/(\d+) nginx: worker process *$", processes, re.M)
+
+    def descriptors(self):
+        """For each worker, how many descriptors of each kind it has"""
+        result = []
+        for worker in self.workers():
+            links = docker("exec", "--privileged", self.name, "sh", "-c",
+                           f"for f in /proc/{worker}/fd/*; do readlink $f; done").stdout.split("\n")
+            links = [link for link in links if link and not link.startswith("/asan/")]
+            result.append(collections.Counter(re.sub(r"[0-9a-f]{12}|[0-9]+", "N", link) for link in links))
+        return result
+
+class Setup:
+    """A new peer and a new nginx"""
+    count = 0
+
+    def __init__(self, conf=None, mode="read", agent="waiting", image=None, wait=True):
+        Setup.count += 1
+        self.marks = 0
+        self.folder = os.path.join(DIR, f"case{Setup.count}")
+        os.mkdir(self.folder)
+        os.chmod(self.folder, 0o755)
+        self.peer = Peer(self.folder, mode)
+        self.nginx = Nginx(self.folder, conf or configuration(), agent, image)
+        current.append(self)
+        if wait:
+            self.nginx.wait_for_agent()
+
+    def settled(self):
+        """The counters after everything until now, with one more request to know when that is"""
+        self.marks += 1
+        path = f"/settled/{self.marks}/"
+        check(self.nginx.try_status(path) == 200, "there is no answer")
+        done = self.peer.finished(path, 1)[0][-1]
+        def later():
+            messages = self.peer.messages()
+            return any(m.kind == COUNTERS for m in messages[messages.index(done):])
+        until(12, "the counters come after a request", later)
+        return self.peer.right_counters(1)
+
+    def remove(self):
+        self.nginx.remove()
+        self.peer.remove()
+
+current = []
+
+def event_id(headers):
+    found = [content for name, content in headers if name.lower() == "x-event-id"]
+    check(len(found) == 1, "the response has", len(found), "ids")
+    return found[0]
+
+def without_flags(session, *unwanted):
+    check(not any(flags(session) & flag for flag in unwanted), "the flags are", flags(session))
+
+# ---------------------------------------------------------------- cases
+
+def without_directives_nothing_is_opened():
+    conf = configuration(http="", location="waf_tag lab;")
+    pull(PUBLISHED_IMAGE)
+    found = []
+    for image in (PUBLISHED_IMAGE, NGINX_IMAGE):
+        setup = Setup(conf, image=image)
+        time.sleep(6)
+        found.append(setup.nginx.descriptors())
+        check(not setup.peer.began() and not setup.peer.messages(), "there is a connection to the peer")
+        setup.remove()
+    check(found[0] and found[0] == found[1], "the descriptors are", found)
+
+def a_get_is_start_headers_end_answer_done():
+    setup = Setup()
+    for i in range(3):
+        status, _, _ = setup.nginx.request("GET", f"/a-get/{i}?x=%20y", headers=[("X-Test", "one two")])
+        check(status == 200, "the status is", status)
+    for i, session in enumerate(setup.peer.finished("/a-get/", 3)):
+        check(kinds(session) == WITHOUT_BODY, "the kinds are", kinds(session))
+        start, headers, _, answer, done = session
+        check(start.session % 2 == 1, "the session is", start.session)
+        expected = {"protocol": "HTTP/1.1", "method": "GET", "host": "a.example.com", "uri": f"/a-get/{i}%3Fx%3D%2520y",
+                    "parsed_host": "a.example.com", "parsed_uri": f"/a-get/{i}", "tag": "lab", "listening_port": "80"}
+        check(expected.items() <= start.fields.items(), "the start is", start.fields)
+        check(headers.fields["last"] == "1" and ["X-Test", "one%20two"] in headers.headers, "the headers are", headers)
+        check(answer.fields["verdict"] in FINAL and answer.fields["id"] == "", "the answer is", answer.fields)
+        check(flags(session) == ANSWERED | INSPECTED and done.fields["status"] == "200", "done is", done.fields)
+    counters = setup.settled()
+    check(counters["written"] >= 3 and counters["dropped"] == counters["unobserved"] == 0, "the counters are", counters)
+
+def check_body(session, size):
+    """The order of the kinds, and the length of the body"""
+    order = " ".join(kinds(session))
+    check(re.fullmatch(f"0 (1 )+8001 ((2 )+8001 )+3 8001 8002", order), "the kinds are", order)
+    parts = [message for message in session if message.kind == BODY]
+    lengths = [int(part.fields["length"]) for part in parts]
+    check(sum(lengths) == size, "the lengths are", lengths, "and not", size)
+    check([part.fields["last"] for part in parts] == ["0"] * (len(parts) - 1) + ["1"], "the last piece is not marked")
+
+def a_post_has_its_body():
+    setup = Setup()
+    for size in (0, 1, 16 * 1024, 1024 * 1024):
+        path = f"/a-post/{size}"
+        status, _, _ = setup.nginx.request("POST", path, b"a" * size, headers=[("Content-Type", "text/plain")], seconds=60)
+        check(status == 200, "the status is", status)
+        session, = setup.peer.finished(path, 1)
+        if size == 0:
+            check(kinds(session) == WITHOUT_BODY, "the kinds are", kinds(session))
+        else:
+            check_body(session, size)
+        if size == 1:
+            check(kinds(session).count(BODY) == 1, "the kinds are", kinds(session))
+        check(verdicts(session)[-1] in FINAL, "the verdicts are", verdicts(session))
+        without_flags(session, LOST, BLOCKED_RESPONSE, INTERNAL)
+
+def check_blocked_body(session):
+    """The order of the kinds follows from the message that the blocking answer comes after. Returns this message"""
+    check(verdicts(session).count("2") == 1 and verdicts(session)[-1] == "2", "the verdicts are", verdicts(session))
+    at = max(i for i, message in enumerate(session) if message.kind == ANSWER)
+    order, rest = " ".join(kinds(session[:at + 1])), kinds(session[at + 1:])
+    if session[at - 1].kind == END:
+        place, after = "the end", [DONE]
+        check(re.fullmatch("0 (1 )+8001 ((2 )+8001 )+3 8001", order), "the kinds are", kinds(session))
+    else:
+        is_last = session[at - 1].fields.get("last") == "1"
+        place, after = ("the last piece", [END, DONE]) if is_last else ("an earlier piece", [DONE])
+        check(re.fullmatch("0 (1 )+8001( (2 )+8001)+", order), "the kinds are", kinds(session))
+    check(rest == after, "the kinds are", kinds(session))
+    return place
+
+def a_blocked_request_has_verdict_2_and_the_id_of_the_block_page():
+    setup = Setup()
+    form = [("Content-Type", "application/x-www-form-urlencoded")]
+    for name, method, path, body, order in (
+        ("get", "GET", ATTACK, None, "0 1 3 8001 8002"),
+        ("headers", "POST", ATTACK, b"a=1", "0 1 8001 8002"),
+    ):
+        path += f"&case={name}"
+        status, headers, page = setup.nginx.request(method, path, body, headers=form if body else ())
+        check(status == 406 and b"Own title" in page, name, "the status is", status)
+        session, = setup.peer.finished(f"case%3D{name}", 1)
+        check(" ".join(kinds(session)) == order, name, "the kinds are", kinds(session))
+        check(verdicts(session)[-1] == "2" and ids(session)[-1] == event_id(headers), name, "the last answer is", session[-2])
+        check(ids(session)[-1].encode() in page, name, "the page has another id")
+        check(session[-1].fields["verdict"] == "2" and session[-1].fields["status"] == "406", "done is", session[-1].fields)
+        without_flags(session, LOST, BLOCKED_RESPONSE, INTERNAL)
+    # The agent chooses at which message it blocks, so there are several kinds of body
+    sql = b"1'%20OR%201=1--"
+    blocked = 0
+    for name, kind, body in (
+        ("form", form[0][1], b"id=" + sql),
+        ("first", form[0][1], b"id=" + sql + b"&other=2"),
+        ("json", "application/json", b'{"id": "1\' OR 1=1--", "other": 2}'),
+        ("text", "text/plain", b"1' OR 1=1--"),
+        ("untyped", "application/octet-stream", b"id=1' OR 1=1--"),
+        ("large", form[0][1], b"id=" + sql + b"&other=" + b"a" * 100000),
+    ):
+        status, headers, page = setup.nginx.request("POST", f"/upload/{name}", body, headers=[("Content-Type", kind)])
+        session, = setup.peer.finished(f"/upload/{name}", 1)
+        check(status in (200, 406), name, "the status is", status)
+        if status == 200:
+            print(f"  the body {name} is not blocked")
+            check_body(session, len(body))
+            continue
+        blocked += 1
+        print(f"  the body {name} is blocked at", check_blocked_body(session))
+        check(ids(session)[-1] == event_id(headers) and ids(session)[-1].encode() in page, name, "the page has another id")
+        check(session[-1].fields["verdict"] == "2" and session[-1].fields["status"] == "406", "done is", session[-1].fields)
+        without_flags(session, LOST, BLOCKED_RESPONSE, INTERNAL)
+    check(blocked, "no body is blocked")
+
+def only_the_blocked_request_has_an_id():
+    setup = Setup()
+    for host, blocked in (("a.example.com", 406), ("code.example.com", 403)):
+        until(60, "the rule is there", lambda: setup.nginx.try_status(ATTACK, host) == blocked)
+        found = []
+        for i, path in enumerate((ATTACK, "/search?id=1", ATTACK)):
+            mark = f"mark={host[:4]}{i}"
+            status, headers, _ = setup.nginx.request("GET", f"{path}&{mark}", host=host)
+            check(status == (200 if i == 1 else blocked), "the status is", status)
+            session, = setup.peer.finished(mark.replace("=", "%3D"), 1)
+            found += ids(session)
+            if i != 1:
+                check(verdicts(session) == ["2"] and found[-1] == event_id(headers), "the answer is", session[-2])
+        first, normal, last = found
+        check(first and last and first != last and normal == "", host, "the ids are", found)
+
+def internal_redirect_gives_two_sessions():
+    more = f"""
+    location /redirected {{ {OBSERVED} proxy_pass http://127.0.0.1:81/absent; proxy_intercept_errors on; error_page 404 /other; }}
+    location /other {{ {OBSERVED} {BEHIND} }}
+    location /tried {{ {OBSERVED} try_files /missing @named; }}
+    location @named {{ {OBSERVED} {BEHIND} }}
+    """
+    setup = Setup(configuration(more=more))
+    status, _, body = setup.nginx.request("GET", "/redirected")
+    check(status == 404 and body == b"ok GET /other\n", "the response is", status, body)
+    first, second = setup.peer.finished("/redirected", 2)
+    for session in first, second:
+        check(kinds(session) == WITHOUT_BODY, "the kinds are", kinds(session))
+    check(not flags(first) & INTERNAL and flags(second) & INTERNAL, "the flags are", flags(first), flags(second))
+    status, _, body = setup.nginx.request("GET", "/tried")
+    check(status == 200 and body == b"ok GET /tried\n", "the response is", status, body)
+    time.sleep(1)
+    sessions = setup.peer.sessions("/tried")
+    print("  try_files gives", len(sessions), "session(s) with the flags", [flags(s) for s in sessions])
+    check(sessions and all(kinds(session)[-1] == DONE for session in sessions), "the sessions are", sessions)
+    setup.settled()
+
+def a_request_without_an_agent_is_counted():
+    setup = Setup(agent=None, wait=False)
+    for i in range(10):
+        check(setup.nginx.try_status(f"/no-agent/{i}") == 200, "there is no answer")
+    counters = setup.peer.right_counters(12, lambda c: c["unsent"] + c["transparent"] >= 10)
+    print(" ", counters)
+    check(not setup.peer.sessions("/no-agent/"), "a session has messages")
+
+def a_request_over_the_limit_is_counted():
+    # The agent passes its settings to nginx in a file, which it writes when nginx has registered for the first time.
+    # The limit is set there, for a second nginx
+    Setup(agent="limited").remove()
+    container, path = agent("limited").container.name, "/dev/shm/cp_nano_http_attachment_conf"
+    print("  the agent wrote", docker("exec", container, "grep", "max_sessions_per_minute", path).stdout.strip())
+    docker("exec", container, "sed", "-i", 's/\\("max_sessions_per_minute": *\\)[0-9]*/\\130/', path)
+    docker("exec", container, "chmod", "a+r", path)
+    # The requests until the agent answers count too, so there is one per second, and the limit is reached afterwards
+    setup = Setup(agent="limited", wait=False)
+    def registered():
+        time.sleep(1)
+        answered = setup.nginx.try_status("/early") == 200
+        return answered and "successfully registered" in setup.nginx.read()
+    until(120, "nginx has registered and the agent answers", registered)
+    check("max sessions per minute: 30," in setup.nginx.read(), "nginx has another limit")
+    for i in range(60):
+        check(setup.nginx.try_status(f"/often/{i}") == 200, "there is no answer")
+    counters = setup.peer.right_counters(12, lambda c: c["sessions"] >= 60 and c["unsent"] >= 30)
+    sent = len(setup.peer.sessions("/often/"))
+    print(" ", counters, sent, "of 60 sessions have messages")
+    check(sent <= 30 and counters["unsent"] >= 30, "there is no limit")
+
+def counters_arrive_after_a_full_ring():
+    setup = Setup()
+    before = setup.settled()
+    setup.peer.signal("STOP")
+    for i in range(300):
+        check(setup.nginx.try_status(f"/full/{i}") == 200, "there is no answer")
+    setup.peer.signal("CONT")
+    counters = setup.peer.right_counters(10, lambda c: c["sessions"] == before["sessions"] + 300)
+    check(counters["dropped"] > 0 and counters["unobserved"] == 0, "the counters are", counters)
+    done = [m for m in setup.peer.messages() if m.kind == DONE]
+    check(len(done) == counters["written"], len(done), "sessions are done, the counters are", counters)
+    print(" ", counters)
+
+def a_block_of_the_response_has_flag_8():
+    setup = Setup()
+    path = "/go?url=https://www.example.net/page"
+    host = "redirect.example.com"
+    until(60, "the response is blocked", lambda: setup.nginx.try_status(path, host) not in (0, 302))
+    status, _, _ = setup.nginx.request("GET", path + "&last", host=host)
+    session, = setup.peer.finished("last", 1)
+    check(kinds(session) == WITHOUT_BODY and verdicts(session) == ["0"], "the session is", session)
+    check(flags(session) & BLOCKED_RESPONSE and session[-1].fields["verdict"] == "2", "done is", session[-1].fields)
+    check(session[-1].fields["status"] == str(status), "done is", session[-1].fields, "for", status)
+
+def only_workers_connect():
+    http = SOCKET + " proxy_cache_path /tmp/cache keys_zone=cache:1m;"
+    setup = Setup(configuration(http=http, workers=2), agent=None, wait=False)
+    until(20, "both workers connect", lambda: len(setup.peer.began()) >= 2)
+    time.sleep(7)
+    began = setup.peer.began()
+    check(sorted(b[1:3] for b in began) == [(0, 2), (1, 2)], "the connections are", began)
+
+def waf_observer_off_in_a_location():
+    more = f"location /quiet {{ waf_observer off; {BEHIND} }} location /inherited {{ waf_tag lab; {BEHIND} }}"
+    setup = Setup(configuration(server="waf_observer on;", location="waf_tag lab;", more=more))
+    before = setup.settled()
+    for i in range(10):
+        check(setup.nginx.try_status(f"/quiet/{i}") == 200, "there is no answer")
+    for i in range(3):
+        check(setup.nginx.try_status(f"/inherited/{i}") == 200, "there is no answer")
+    setup.peer.finished("/inherited/", 3)
+    after = setup.settled()
+    check(after["sessions"] == before["sessions"] + 3 + 1, "the counters are", before, after)
+    check(not setup.peer.sessions("/quiet/"), "a session has messages")
+
+def wrong_directives_are_refused():
+    folder = os.path.join(DIR, "wrong")
+    os.mkdir(folder)
+    def test(conf):
+        with open(os.path.join(folder, "nginx.conf"), "w") as file:
+            file.write(conf)
+        os.chmod(os.path.join(folder, "nginx.conf"), 0o644)
+        return docker("run", "--rm", "--label", LABEL, "--memory", NGINX_MEMORY, "--tmpfs", "/tmp", "--entrypoint", "nginx",
+                      *report_options(), "-v", f"{folder}/nginx.conf:/etc/nginx/nginx.conf:ro", NGINX_IMAGE, "-t", fails=True)
+    path = lambda size: "waf_observer_socket /" + "a" * (size - 1) + ";"
+    for name, conf, accepted in (
+        ("107 bytes", configuration(http=path(107)), True),
+        ("108 bytes", configuration(http=path(108)), False),
+        ("a relative path", configuration(http="waf_observer_socket observer/socket;"), False),
+        ("an empty path", configuration(http='waf_observer_socket "";'), False),
+        ("a second socket", configuration(http=SOCKET + SOCKET), False),
+        ("a socket in server", configuration(server=SOCKET), False),
+        ("a value that is neither on nor off", configuration(location="waf_observer yes;"), False),
+    ):
+        result = test(conf)
+        check((result.returncode == 0) == accepted, name, result.returncode, result.stderr)
+        if not accepted:
+            check("waf_observer" in result.stderr, name, result.stderr)
+
+def mixed_requests():
+    """500 artificial requests: method, path, body, host"""
+    result = []
+    for i in range(125):
+        result.append(("GET", f"/plain/{i}?a={i}&b=two", None, "a.example.com"))
+        kind = i % 5
+        if kind == 0:
+            result.append(("GET", ATTACK, None, "a.example.com"))
+        elif kind == 1:
+            result.append(("HEAD", ATTACK, None, "a.example.com"))
+        elif kind == 2:
+            result.append(("GET", ATTACK, None, "code.example.com"))
+        elif kind == 3:
+            result.append(("POST", "/form", b"id=1'%20OR%201=1--", "a.example.com"))
+        else:
+            result.append(("HEAD", f"/plain/{i}", None, "a.example.com"))
+        result.append(("POST", f"/upload/{i}", b"text=" + b"a" * (i * 331), "a.example.com"))
+        result.append((("GET", "/absent"), ("GET", "/failing"), ("DELETE", "/thing"), ("PUT", "/thing"))[i % 4] +
+                      (None, "b.example.com"))
+    return result
+
+EVENT = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+def comparable(answer):
+    """The answer without its date and with a fixed id"""
+    status, headers, body = answer
+    result = []
+    event = None
+    for name, content in headers:
+        if name.lower() == "x-event-id":
+            check(re.fullmatch(EVENT, content), "the id is", content)
+            event, content = content, "id"
+        result.append((name, "date" if name.lower() == "date" else content))
+    found = re.search(rb"Incident Id: ([^<\s]*)", body)
+    if found:
+        check(found[1].decode() == event, "the ids are", found[1], event)
+        body = body.replace(found[1], b"id")
+    return status, result, body
+
+expected_answers = []
+
+def answers(nginx):
+    result = []
+    for method, path, body, host in mixed_requests():
+        form = [("Content-Type", "application/x-www-form-urlencoded")] if body else ()
+        result.append(comparable(nginx.request(method, path, body, host, form)))
+    return result
+
+SILENT_MODES = ("short-answer", "no-descriptor", "two-descriptors", "unsealed", "small", "huge-pages", "hole")
+READING_MODES = ("read", "slow", "stop", "bad-position", "close", "hole-later")
+
+def answers_do_not_change(mode):
+    def ready(setup):
+        for host, status in (("a.example.com", 406), ("code.example.com", 403)):
+            until(60, "the rule is there", lambda: setup.nginx.try_status(ATTACK, host) == status)
+    if not expected_answers:
+        off = Setup(configuration(location="waf_observer off; waf_tag lab;"))
+        ready(off)
+        expected_answers.extend(answers(off.nginx))
+        off.remove()
+        statuses = collections.Counter(status for status, _, _ in expected_answers)
+        print("  the statuses with off:", dict(statuses))
+        check(len(expected_answers) == 500 and {200, 403, 404, 406, 503} <= set(statuses), "the requests are not a mix")
+    setup = Setup(mode=mode)
+    ready(setup)
+    workers = setup.nginx.workers()
+    for request, expected, found in zip(mixed_requests(), expected_answers, answers(setup.nginx)):
+        check(expected == found, request[:2], "\nexpected", expected, "\nfound", found)
+    check(workers and setup.nginx.workers() == workers, "the workers have changed")
+    check(setup.peer.began(), "there was no connection")
+    if mode in SILENT_MODES:
+        until(10, "the module ends the connection", lambda: setup.peer.ended("the module"))
+        check(not setup.peer.messages(), "there are messages")
+    if mode == "bad-position":
+        until(10, "the module ends the connection", lambda: setup.peer.ended("the module"))
+        check(all(count <= 10 for count in collections.Counter(m.connection for m in setup.peer.messages()).values()),
+              "there are more than 10 messages")
+    if mode == "close":
+        check(setup.peer.ended("the peer"), "the peer did not end the connection")
+    if mode == "read":
+        counters = setup.settled()
+        check(counters["written"] >= 500 and counters["dropped"] == 0, "the counters are", counters)
+    check(setup.peer.running(), "the peer has ended")
+
+def send_many(nginx, count, threads=8):
+    """Many requests on connections that stay open. Returns how many got 200"""
+    answered = [0] * threads
+    def send(number):
+        connection = None
+        request = b"GET /many HTTP/1.1\r\nHost: a.example.com\r\n\r\n"
+        for _ in range(count // threads):
+            for _ in range(2):  # nginx ends a connection after some requests
+                try:
+                    if connection is None:
+                        connection = socket.create_connection(("127.0.0.1", nginx.port), 30)
+                    connection.sendall(request)
+                    data = b""
+                    while not data.endswith(b"ok GET /many\n"):
+                        part = connection.recv(65536)
+                        if not part:
+                            raise ConnectionError
+                        data += part
+                    answered[number] += data.startswith(b"HTTP/1.1 200")
+                    if b"\r\nConnection: close" in data:
+                        connection.close()
+                        connection = None
+                    break
+                except ConnectionError:
+                    connection.close()
+                    connection = None
+    running = [threading.Thread(target=send, args=(number,)) for number in range(threads)]
+    for thread in running:
+        thread.start()
+    for thread in running:
+        thread.join()
+    return sum(answered)
+
+def a_stopped_reader_does_not_block():
+    setup = Setup(mode="stop")
+    begin = time.monotonic()
+    answered = send_many(setup.nginx, 20000)
+    print(f"  20000 requests took {time.monotonic() - begin:.1f} s")
+    check(answered == 20000, "only", answered, "requests were answered")
+    check(not setup.peer.messages(), "the peer has read")
+    # This one never reads, so another one shows the counters of the worker
+    setup.peer.remove()
+    setup.peer = Peer(setup.folder)
+    counters = setup.peer.right_counters(30)
+    print(" ", counters)
+    check(counters["sessions"] >= 20000 and counters["dropped"] > 19000, "the counters are", counters)
+
+def a_cancelled_thread_leaves_the_ring_usable():
+    setup = Setup(agent="default")
+    container = agent("default").container.name
+    docker("pause", container)
+    try:
+        # Not more, or the module makes a pause
+        for i in range(4):
+            check(setup.nginx.try_status(f"/cancelled/{i}") == 200, "there is no answer")
+        sessions = setup.peer.finished("/cancelled/", 4)
+    finally:
+        docker("unpause", container)
+    print("  the sessions without an answer:", [" ".join(kinds(session)) for session in sessions])
+    check(all(START in kinds(session) and not flags(session) & ANSWERED for session in sessions), "the sessions are", sessions)
+    setup.nginx.wait_for_agent()
+    for i in range(20):
+        check(setup.nginx.try_status(f"/after/{i}") == 200, "there is no answer")
+    sessions = setup.peer.finished("/after/", 20)
+    check(all(kinds(session)[0] == START for session in sessions), "the sessions are", sessions)
+    whole = [session for session in sessions if kinds(session) == WITHOUT_BODY and flags(session) & ANSWERED]
+    check(len(whole) >= 10, "only", len(whole), "of 20 sessions are complete")
+    check(setup.settled()["dropped"] == 0, "a session was dropped")
+    check(setup.peer.running(), "a message was not valid")
+
+def reload_and_kill():
+    setup = Setup(agent="default")
+    stop = threading.Event()
+    failed = []
+    def load():
+        i = 0
+        while not stop.is_set():
+            i += 1
+            if setup.nginx.try_status(f"/load/{i}") != 200:
+                failed.append(i)
+    threads = [threading.Thread(target=load) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    try:
+        old = {process for *_, process in setup.peer.began()}
+        begin = time.monotonic()
+        docker("exec", setup.nginx.name, "nginx", "-s", "reload")
+        until(30, "the new worker connects", lambda: {process for *_, process in setup.peer.began()} - old)
+        print(f"  a new connection after the reload: {time.monotonic() - begin:.1f} s")
+        time.sleep(3)
+        check(setup.peer.running(), "a message was not valid")
+        setup.peer.remove()
+        begin = time.monotonic()
+        setup.peer = Peer(setup.folder)
+        until(30, "the worker connects to the new peer", setup.peer.began)
+        print(f"  a new connection after the new start of the peer: {time.monotonic() - begin:.1f} s")
+        until(30, "messages arrive", lambda: setup.peer.sessions("/load/"))
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join()
+    check(not failed, len(failed), "requests were not answered")
+    setup.peer.right_counters(12)
+    check(setup.peer.running(), "a message was not valid")
+
+def frame(kind, flags, stream, payload=b""):
+    return struct.pack(">I", len(payload))[1:] + bytes([kind, flags]) + struct.pack(">I", stream) + payload
+
+def parallel_http2(nginx, requests, seconds=60):
+    """The requests at the same time on one connection: (path, body). Returns the streams that ended"""
+    def field(name, content):
+        return b"\0" + bytes([len(name)]) + name.encode() + bytes([len(content)]) + content.encode()
+    data = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0)
+    for i, (path, body) in enumerate(requests):
+        head = field(":method", "POST" if body else "GET") + field(":scheme", "http") + field(":path", path)
+        data += frame(1, 4 if body else 5, 2 * i + 1, head + field(":authority", "a.example.com"))
+    for start in range(0, max(len(body) for _, body in requests), 100):  # the bodies in turns
+        for i, (_, body) in enumerate(requests):
+            if start < len(body):
+                data += frame(0, start + 100 >= len(body), 2 * i + 1, body[start:start + 100])
+    ended, received = set(), b""
+    with socket.create_connection(("127.0.0.1", nginx.port), seconds) as s:
+        s.sendall(data)
+        while len(ended) < len(requests):
+            part = s.recv(65536)
+            check(part, "the connection was closed")
+            received += part
+            while len(received) >= 9 and len(received) >= 9 + int.from_bytes(received[:3], "big"):
+                size, kind, flag = int.from_bytes(received[:3], "big"), received[3], received[4]
+                stream = int.from_bytes(received[5:9], "big")
+                check(kind not in (3, 7), "a stream or the connection was refused")
+                if kind in (0, 1) and flag & 1:
+                    ended.add(stream)
+                received = received[9 + size:]
+    return len(ended)
+
+def http2_and_slow_body():
+    setup = Setup(configuration(server="http2 on;"))
+    sizes = [0, 1, 99, 100, 101, 1000, 2500, 0, 40, 777]
+    for turn in range(5):
+        requests = [(f"/two/{turn}/{i}/", b"b" * size) for i, size in enumerate(sizes)]
+        check(parallel_http2(setup.nginx, requests) == len(requests), "not all requests were answered")
+    for turn in range(5):
+        for i, size in enumerate(sizes):
+            session, = setup.peer.finished(f"/two/{turn}/{i}/", 1)
+            check(session[0].fields["protocol"] == "HTTP/2.0", "the start is", session[0].fields)
+            if size == 0:
+                check(kinds(session) == WITHOUT_BODY, "the kinds are", kinds(session))
+            else:
+                check_body(session, size)
+    status, _, _ = setup.nginx.request("POST", "/slow", b"c" * 300, pieces=1, seconds=60)
+    check(status == 200, "the status is", status)
+    session, = setup.peer.finished("/slow", 1)
+    check_body(session, 300)
+    print("  300 bytes came in", kinds(session).count(BODY), "pieces")
+    check(kinds(session).count(BODY) > 10, "the body did not come in pieces")
+
+CASES = [
+    without_directives_nothing_is_opened, a_get_is_start_headers_end_answer_done, a_post_has_its_body,
+    a_blocked_request_has_verdict_2_and_the_id_of_the_block_page, only_the_blocked_request_has_an_id,
+    internal_redirect_gives_two_sessions, a_request_without_an_agent_is_counted,
+    a_request_over_the_limit_is_counted,
+    counters_arrive_after_a_full_ring, a_block_of_the_response_has_flag_8, only_workers_connect,
+    waf_observer_off_in_a_location, wrong_directives_are_refused, answers_do_not_change,
+    a_stopped_reader_does_not_block, a_cancelled_thread_leaves_the_ring_usable, reload_and_kill, http2_and_slow_body,
+]
+runs = []
+for case in CASES:
+    if case is answers_do_not_change:
+        runs += [(f"{case.__name__}:{mode}", case, (mode,)) for mode in READING_MODES + SILENT_MODES]
+    else:
+        runs.append((case.__name__, case, ()))
+unknown = [name for name in WANTED if not any(name in (run[0], run[1].__name__) for run in runs)]
+if unknown:
+    sys.exit(f"there is no case {unknown}")
+
+def show_logs(setup):
+    for title, text in (("nginx", setup.nginx.read()), ("peer, connections", setup.peer.read()),
+                        ("peer, messages", setup.peer.read("out"))):
+        print(f"  --- {title}")
+        print("\n".join("  " + line[:400] for line in text.split("\n")[-25:]))
+
+failures = []
+for name, function, arguments in runs:
+    if WANTED and name not in WANTED and function.__name__ not in WANTED:
+        continue
+    print(f"=== {name}", flush=True)
+    begin = time.monotonic()
+    try:
+        function(*arguments)
+        for setup in current:
+            check(setup.nginx.running() or setup.nginx.process.returncode == 137, "nginx has ended")
+        print(f"ok    {name} ({time.monotonic() - begin:.0f} s)", flush=True)
+    except Exception as failure:
+        failures.append(name)
+        print(f"WRONG {name}: {type(failure).__name__}: {str(failure)[:3000]}", flush=True)
+        for setup in current:
+            show_logs(setup)
+        if isinstance(failure, Failure) and "the agent starts" in str(failure):
+            for path in sorted(os.listdir(DIR)):
+                if "-agent." in path:
+                    with open(os.path.join(DIR, path), errors="replace") as file:
+                        print("\n".join(file.read().split("\n")[-40:]))
+    for setup in current:
+        setup.remove()
+    current.clear()
+
+if IS_ASAN:
+    reports = 0
+    named = 0
+    # The reports belong to the users of the containers
+    docker("run", "--rm", "--label", LABEL, "--memory", "256m", "-v", f"{ASAN_DIR}:/asan", "--entrypoint", "chown", NGINX_IMAGE,
+           "-R", f"{os.getuid()}:{os.getgid()}", "/asan")
+    for path in (os.path.join(folder, name) for folder, _, names in os.walk(ASAN_DIR) for name in names):
+        with open(path, errors="replace") as file:
+            for report in re.split(r"^=+$", file.read(), flags=re.M):
+                reports += "AddressSanitizer" in report
+                named += "AddressSanitizer" in report and "observer" in report
+    print(f"AddressSanitizer: {reports} reports, {named} of them name the observer; the folder is {ASAN_DIR}")
+    if named:
+        failures.append("AddressSanitizer")
+
+print("failed: " + ", ".join(failures) if failures else "all cases are right")
+sys.exit(bool(failures))
+EOF2
+python3 -Iu "$dir/driver.py" "$dir" "$label" "$@"

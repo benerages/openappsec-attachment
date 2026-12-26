@@ -28,6 +28,7 @@
 #include "ngx_cp_utils.h"
 #include "ngx_cp_initializer.h"
 #include "ngx_http_cp_attachment_module.h"
+#include "ngx_cp_observer.h"
 #include "nano_attachment_common.h"
 
 extern ngx_uint_t current_config_version; ///< NGINX configuration version.
@@ -58,6 +59,15 @@ static char * ngx_cp_attachment_merge_conf(ngx_conf_t *conf, void *curr, void *n
 /// @return NGX_CONF_OK
 ///
 static char * ngx_cp_attachment_set_num_workers_conf(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+
+///
+/// @brief Sets the path of the socket of oas-agent.
+/// @param[in, out] cf NGINX configuration.
+/// @param[in, out] cmd NGINX command.
+/// @param[in, out] conf NGINX CP configuration.
+/// @return NGX_CONF_OK, or the text of the error.
+///
+static char * ngx_cp_attachment_set_observer_socket(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 
 ///
 /// @brief Inits NGINX CP attachment.
@@ -135,6 +145,22 @@ static ngx_command_t ngx_cp_attachment_commands[] = {
         ngx_conf_set_str_slot,
         NGX_HTTP_LOC_CONF_OFFSET,
         offsetof(ngx_cp_attachment_conf_t, waf_tag),
+        NULL
+    },
+    {
+        ngx_string("waf_observer_socket"),
+        NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
+        ngx_cp_attachment_set_observer_socket,
+        NGX_HTTP_MAIN_CONF_OFFSET,
+        0,
+        NULL
+    },
+    {
+        ngx_string("waf_observer"),
+        NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
+        ngx_conf_set_flag_slot,
+        NGX_HTTP_LOC_CONF_OFFSET,
+        offsetof(ngx_cp_attachment_conf_t, observer),
         NULL
     },
 #ifdef NGINX_ASYNC_SUPPORTED
@@ -218,6 +244,27 @@ ngx_cp_attachment_set_num_workers_conf(ngx_conf_t *cf, ngx_command_t *cmd, void 
     return NGX_CONF_OK;
 }
 
+static char *
+ngx_cp_attachment_set_observer_socket(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    (void) cmd;
+#ifdef NGINX_ASYNC_SUPPORTED
+    (void) cf;
+    (void) conf;
+    return "is not available in a module with the asynchronous mode";
+#else
+    ngx_cp_attachment_conf_t *ccf = conf;
+    ngx_str_t *value = cf->args->elts;
+
+    if (ccf->observer_socket.data != NULL) return "is duplicate";
+    if (value[1].len == 0 || value[1].data[0] != '/') return "needs an absolute path";
+    if (value[1].len >= sizeof(attachment_server.sun_path)) return "has a path that is too long";
+
+    ccf->observer_socket = value[1];
+    return NGX_CONF_OK;
+#endif
+}
+
 static void *
 ngx_cp_attachment_create_conf(ngx_conf_t *conf)
 {
@@ -240,6 +287,7 @@ ngx_cp_attachment_create_conf(ngx_conf_t *conf)
 #ifdef NGINX_ASYNC_SUPPORTED
     module_conf->async_mode = NGX_CONF_UNSET;
 #endif
+    module_conf->observer = NGX_CONF_UNSET;
     ngx_str_null(&module_conf->waf_tag);
     write_dbg(DBG_LEVEL_DEBUG, "Successfully created attachment module configuration");
     return module_conf;
@@ -335,6 +383,7 @@ ngx_cp_attachment_merge_conf(ngx_conf_t *configure, void *curr, void *next)
 #ifdef NGINX_ASYNC_SUPPORTED
     ngx_conf_merge_value(conf->async_mode, prev->async_mode, 0);
 #endif
+    ngx_conf_merge_value(conf->observer, prev->observer, 0);
     ngx_conf_merge_str_value(conf->waf_tag, prev->waf_tag, "");
 
     write_dbg(DBG_LEVEL_DEBUG, "Successfully set attachment module configuration in nginx configuration chain");
@@ -481,6 +530,7 @@ ngx_cp_attachment_init_worker(ngx_cycle_t *cycle)
 {
     ngx_core_conf_t *core_main_conf;
     ngx_cp_attachment_conf_t *attachment_conf;
+    ngx_cp_attachment_conf_t *observer_conf;
     
     init_global_logging_data();
 
@@ -540,6 +590,9 @@ ngx_cp_attachment_init_worker(ngx_cycle_t *cycle)
     write_dbg(DBG_LEVEL_INFO, "Nginx version does not support async mode");
 #endif
 
+    observer_conf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_cp_attachment_module);
+    ngx_cp_observer_init_worker(cycle, observer_conf != NULL ? &observer_conf->observer_socket : NULL);
+
     return NGX_OK;
 }
 
@@ -563,6 +616,7 @@ ngx_cp_attachment_fini_worker(ngx_cycle_t *cycle)
 #ifdef NGINX_ASYNC_SUPPORTED
     ngx_cp_async_cleanup();
 #endif
+    ngx_cp_observer_fini_worker();
 }
 
 static ngx_int_t

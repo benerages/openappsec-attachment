@@ -30,6 +30,7 @@
 #include "ngx_http_cp_attachment_module.h"
 #include "ngx_cp_metric.h"
 #include "ngx_cp_hooks.h"
+#include "ngx_cp_observer.h"
 
 #define NGX_CP_CONF_DISABLED 0
 #define NGX_CP_CONF_ENABLED 1
@@ -257,6 +258,7 @@ ngx_http_cp_send_data_to_service(
     for (max_retries = 5; max_retries > 0; max_retries--) {
         err_code = sendChunkedData(ipc, fragments_sizes, (const char **)fragments, num_of_data_elem);
         if (res == NGX_OK && err_code == 0) {
+            ngx_cp_observer_send(cur_session_id, fragments, fragments_sizes, num_of_data_elem);
             return NGX_OK;
         }
 
@@ -266,6 +268,7 @@ ngx_http_cp_send_data_to_service(
             *was_waiting = 1;
         }
 
+        ngx_cp_observer_waited(cur_session_id);
         res = ngx_http_cp_wait_for_service(cur_session_id, chunk_type, tout_retries, filter_mode);
         if (res != NGX_OK && res != NGX_AGAIN) return res;
     }
@@ -618,8 +621,11 @@ ngx_http_cp_is_reconf_needed()
     return NGX_ERROR;
 }
 
-ngx_int_t
-ngx_http_cp_reply_receiver(
+///
+/// @brief Receives the replies of the nano service, see ngx_http_cp_reply_receiver.
+///
+static ngx_int_t
+reply_receiver_inner(
     ngx_int_t *expected_replies,
     ServiceVerdict *verdict,
     ngx_int_t *inspect_all_response_headers,
@@ -810,6 +816,69 @@ ngx_http_cp_reply_receiver(
 
     write_dbg(DBG_LEVEL_DEBUG, "No verdict received from the nano service");
     return NGX_OK;
+}
+
+///
+/// @brief Checks if the replies to this kind of chunk are about the request, and not about its response.
+///
+static ngx_int_t
+is_reply_about_request(ngx_http_request_t *request, AttachmentDataType chunk_type)
+{
+    ngx_http_cp_session_data *session_data_p;
+
+    if (chunk_type == REQUEST_END || chunk_type == REQUEST_BODY) return 1;
+    if (chunk_type != REQUEST_DELAYED_VERDICT) return 0;
+    session_data_p = recover_cp_session_data(request);
+    return session_data_p != NULL && !session_data_p->observer.response;
+}
+
+ngx_int_t
+ngx_http_cp_reply_receiver(
+    ngx_int_t *expected_replies,
+    ServiceVerdict *verdict,
+    ngx_int_t *inspect_all_response_headers,
+    uint32_t cur_session_id,
+    ngx_http_request_t *request,
+    ngx_http_cp_modification_list **modification_list,
+    AttachmentDataType chunk_type,
+    uint64_t processed_body_size,
+    ngx_uint_t filter_mode
+)
+{
+    ngx_int_t are_replies_expected = *expected_replies != 0;
+    const char *uuid = NULL;
+    size_t uuid_len = 0;
+    struct timespec begin;
+    struct timespec end;
+    ngx_int_t res;
+
+    clock_gettime(CLOCK_MONOTONIC, &begin);
+    res = reply_receiver_inner(
+        expected_replies,
+        verdict,
+        inspect_all_response_headers,
+        cur_session_id,
+        request,
+        modification_list,
+        chunk_type,
+        processed_body_size,
+        filter_mode
+    );
+    if (!are_replies_expected || res == NGX_ERROR || !is_reply_about_request(request, chunk_type)) return res;
+
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    if (*verdict == TRAFFIC_VERDICT_DROP) {
+        uuid = get_web_response_uuid();
+        uuid_len = get_web_response_uuid_size();
+    }
+    ngx_cp_observer_answer(
+        cur_session_id,
+        *verdict,
+        (uint32_t)((end.tv_sec - begin.tv_sec) * 1000000 + (end.tv_nsec - begin.tv_nsec) / 1000),
+        uuid,
+        uuid_len
+    );
+    return res;
 }
 
 ///

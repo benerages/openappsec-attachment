@@ -19,6 +19,7 @@
 #include "ngx_cp_failing_state.h"
 #include "ngx_cp_hooks.h"
 #include "ngx_cp_metric.h"
+#include "ngx_cp_observer.h"
 
 #include <pthread.h>
 #include <sched.h>
@@ -52,6 +53,8 @@ ngx_cp_run_in_thread_timeout(CpThreadRoutine thread_func, void *arg, int timeout
     pthread_t thread;
     struct timespec ts;
     struct ngx_http_cp_event_thread_ctx_t *ctx = (struct ngx_http_cp_event_thread_ctx_t *)arg;
+
+    ngx_cp_observer_enter(ctx->session_data_p);
 
     if (inspection_mode == NO_THREAD) return ngx_cp_run_without_thread_timeout(thread_func, arg, func_name);
 

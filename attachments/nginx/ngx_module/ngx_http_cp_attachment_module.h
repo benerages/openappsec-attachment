@@ -33,6 +33,8 @@ typedef struct {
     ngx_uint_t current_loc_config_version; ///< NGINX configuration version.
     ngx_str_t waf_tag; ///< WAF tag value for the location block.
     ngx_flag_t async_mode; ///< Flags if async mode is enabled (default: true).
+    ngx_flag_t observer; ///< Flags if copies of the requests go to oas-agent (default: false).
+    ngx_str_t observer_socket; ///< Path of the socket of oas-agent, only in the main configuration.
 } ngx_cp_attachment_conf_t;
 
 ///
