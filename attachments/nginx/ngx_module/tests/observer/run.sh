@@ -123,7 +123,9 @@ def report_options():
     folder = os.path.join(ASAN_DIR, str(len(os.listdir(ASAN_DIR))))
     os.mkdir(folder)
     os.chmod(folder, 0o777)
-    return ["-v", f"{folder}:/asan"]
+    # Without suppress_equal_pcs=0 a process writes only the first report for each place in the code, and all calls of
+    # memcpy are the same place
+    return ["-v", f"{folder}:/asan", "-e", "ASAN_OPTIONS=halt_on_error=0:suppress_equal_pcs=0:log_path=/asan/report"]
 
 # AddressSanitizer needs more memory
 NGINX_MEMORY = "4g" if IS_ASAN else "1g"
