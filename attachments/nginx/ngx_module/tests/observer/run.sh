@@ -476,13 +476,27 @@ def a_post_has_its_body():
         check(verdicts(session)[-1] in FINAL, "the verdicts are", verdicts(session))
         without_flags(session, LOST, BLOCKED_RESPONSE, INTERNAL)
 
+def check_blocked_body(session):
+    """The order of the kinds follows from the message that the blocking answer comes after. Returns this message"""
+    check(verdicts(session).count("2") == 1 and verdicts(session)[-1] == "2", "the verdicts are", verdicts(session))
+    at = max(i for i, message in enumerate(session) if message.kind == ANSWER)
+    order, rest = " ".join(kinds(session[:at + 1])), kinds(session[at + 1:])
+    if session[at - 1].kind == END:
+        place, after = "the end", [DONE]
+        check(re.fullmatch("0 (1 )+8001 ((2 )+8001 )+3 8001", order), "the kinds are", kinds(session))
+    else:
+        is_last = session[at - 1].fields.get("last") == "1"
+        place, after = ("the last piece", [END, DONE]) if is_last else ("an earlier piece", [DONE])
+        check(re.fullmatch("0 (1 )+8001( (2 )+8001)+", order), "the kinds are", kinds(session))
+    check(rest == after, "the kinds are", kinds(session))
+    return place
+
 def a_blocked_request_has_verdict_2_and_the_id_of_the_block_page():
     setup = Setup()
     form = [("Content-Type", "application/x-www-form-urlencoded")]
     for name, method, path, body, order in (
         ("get", "GET", ATTACK, None, "0 1 3 8001 8002"),
         ("headers", "POST", ATTACK, b"a=1", "0 1 8001 8002"),
-        ("body", "POST", "/search?", b"id=1'%20OR%201=1--", "0 1 8001 2 8001 3 8002"),
     ):
         path += f"&case={name}"
         status, headers, page = setup.nginx.request(method, path, body, headers=form if body else ())
@@ -493,6 +507,30 @@ def a_blocked_request_has_verdict_2_and_the_id_of_the_block_page():
         check(ids(session)[-1].encode() in page, name, "the page has another id")
         check(session[-1].fields["verdict"] == "2" and session[-1].fields["status"] == "406", "done is", session[-1].fields)
         without_flags(session, LOST, BLOCKED_RESPONSE, INTERNAL)
+    # The agent chooses at which message it blocks, so there are several kinds of body
+    sql = b"1'%20OR%201=1--"
+    blocked = 0
+    for name, kind, body in (
+        ("form", form[0][1], b"id=" + sql),
+        ("first", form[0][1], b"id=" + sql + b"&other=2"),
+        ("json", "application/json", b'{"id": "1\' OR 1=1--", "other": 2}'),
+        ("text", "text/plain", b"1' OR 1=1--"),
+        ("untyped", "application/octet-stream", b"id=1' OR 1=1--"),
+        ("large", form[0][1], b"id=" + sql + b"&other=" + b"a" * 100000),
+    ):
+        status, headers, page = setup.nginx.request("POST", f"/upload/{name}", body, headers=[("Content-Type", kind)])
+        session, = setup.peer.finished(f"/upload/{name}", 1)
+        check(status in (200, 406), name, "the status is", status)
+        if status == 200:
+            print(f"  the body {name} is not blocked")
+            check_body(session, len(body))
+            continue
+        blocked += 1
+        print(f"  the body {name} is blocked at", check_blocked_body(session))
+        check(ids(session)[-1] == event_id(headers) and ids(session)[-1].encode() in page, name, "the page has another id")
+        check(session[-1].fields["verdict"] == "2" and session[-1].fields["status"] == "406", "done is", session[-1].fields)
+        without_flags(session, LOST, BLOCKED_RESPONSE, INTERNAL)
+    check(blocked, "no body is blocked")
 
 def only_the_blocked_request_has_an_id():
     setup = Setup()
