@@ -579,6 +579,13 @@ def a_request_without_an_agent_is_counted():
     check(not setup.peer.sessions("/no-agent/"), "a session has messages")
 
 def a_request_over_the_limit_is_counted():
+    # The agent passes its settings to nginx in this file. With the setting in its configuration it still writes 0,
+    # so the limit is set here
+    container, path = agent("limited").container.name, "/dev/shm/cp_nano_http_attachment_conf"
+    until(60, "the agent writes the settings for nginx", lambda: docker(
+        "exec", container, "grep", "-q", '"max_sessions_per_minute": *[0-9]', path, fails=True).returncode == 0)
+    docker("exec", container, "sed", "-i", 's/\\("max_sessions_per_minute": *\\)[0-9]*/\\130/', path)
+    docker("exec", container, "chmod", "a+r", path)
     # The requests until the agent answers count too, so there is one per second, and the limit is reached afterwards
     setup = Setup(agent="limited", wait=False)
     def registered():
@@ -586,10 +593,11 @@ def a_request_over_the_limit_is_counted():
         answered = setup.nginx.try_status("/early") == 200
         return answered and "successfully registered" in setup.nginx.read()
     until(120, "nginx has registered and the agent answers", registered)
+    check("max sessions per minute: 30," in setup.nginx.read(), "nginx has another limit")
     for i in range(60):
-        check(setup.nginx.try_status(f"/limit/{i}") == 200, "there is no answer")
+        check(setup.nginx.try_status(f"/often/{i}") == 200, "there is no answer")
     counters = setup.peer.right_counters(12, lambda c: c["sessions"] >= 60 and c["unsent"] >= 30)
-    sent = len(setup.peer.sessions("/limit/"))
+    sent = len(setup.peer.sessions("/often/"))
     print(" ", counters, sent, "of 60 sessions have messages")
     check(sent <= 30 and counters["unsent"] >= 30, "there is no limit")
 
