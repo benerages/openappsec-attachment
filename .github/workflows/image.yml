@@ -126,6 +126,35 @@ jobs:
           path: out
           retention-days: 1
 
+  # The ring for oas-agent, without nginx. It needs no other job and no other job needs it.
+  observer-ring:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: attachments/nginx/ngx_module/tests/observer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: AddressSanitizer and UndefinedBehaviorSanitizer
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            ring_test.c ../../ngx_cp_observer_ring.c -o ring_test -pthread
+          ./ring_test
+      - name: ThreadSanitizer
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -fno-sanitize-recover=all \
+            ring_test.c ../../ngx_cp_observer_ring.c -o ring_test -pthread
+          setarch -R ./ring_test  # ThreadSanitizer needs addresses that are not random
+
   # A job of its own: only this one may write packages, and it runs nothing from the image.
   publish:
     needs: [plan, image]
