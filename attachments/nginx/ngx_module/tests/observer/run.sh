@@ -579,11 +579,11 @@ def a_request_without_an_agent_is_counted():
     check(not setup.peer.sessions("/no-agent/"), "a session has messages")
 
 def a_request_over_the_limit_is_counted():
-    # The agent passes its settings to nginx in this file. With the setting in its configuration it still writes 0,
-    # so the limit is set here
+    # The agent passes its settings to nginx in a file, which it writes when nginx has registered for the first time.
+    # The limit is set there, for a second nginx
+    Setup(agent="limited").remove()
     container, path = agent("limited").container.name, "/dev/shm/cp_nano_http_attachment_conf"
-    until(60, "the agent writes the settings for nginx", lambda: docker(
-        "exec", container, "grep", "-q", '"max_sessions_per_minute": *[0-9]', path, fails=True).returncode == 0)
+    print("  the agent wrote", docker("exec", container, "grep", "max_sessions_per_minute", path).stdout.strip())
     docker("exec", container, "sed", "-i", 's/\\("max_sessions_per_minute": *\\)[0-9]*/\\130/', path)
     docker("exec", container, "chmod", "a+r", path)
     # The requests until the agent answers count too, so there is one per second, and the limit is reached afterwards
