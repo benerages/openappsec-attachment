@@ -39,6 +39,8 @@
 #define MAX_MESSAGE_DATA (32 * 1024)
 /// The bytes of a segment of the queue, as SHARED_MEMORY_SEGMENT_ENTRY_SIZE in shared_ring_queue.h.
 #define QUEUE_SEGMENT_SIZE 4096
+/// The bytes of a body message before its data: type, session id, last chunk flag and part number.
+#define BODY_MESSAGE_FIELDS_SIZE 8
 
 static const ngx_int_t inspection_irrelevant = INSPECTION_IRRELEVANT;
 
@@ -1454,7 +1456,7 @@ ngx_http_cp_body_sender(
     set_fragments_identifiers(fragments, fragments_sizes, (uint16_t *)&body_type, &session_data->session_id);
 
     num_parts_sent = 0;
-    part_count = (body_type == RESPONSE_BODY) ? *part_number : 0;
+    part_count = *part_number;
     
     for (chain_iter = input; chain_iter && chunks_processed < max_chunks_to_process; ) {
         // For each NGINX buffer, fragment the buffer and then send the fragments to the nano service.
@@ -1517,7 +1519,7 @@ ngx_http_cp_body_sender(
             num_parts_sent++;
             is_empty_chain = 0;
             chunks_processed++;
-            segments += piece_size / QUEUE_SEGMENT_SIZE + 1;
+            segments += (piece_size + BODY_MESSAGE_FIELDS_SIZE + QUEUE_SEGMENT_SIZE - 1) / QUEUE_SEGMENT_SIZE;
         }
 
         if (piece_size < buf_size) {
@@ -1537,6 +1539,7 @@ ngx_http_cp_body_sender(
         }
     }
 
+    *part_number = part_count;
     *is_last_part = is_last_chunk;
     *num_messages_sent = num_parts_sent;
 

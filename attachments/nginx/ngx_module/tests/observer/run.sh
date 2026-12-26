@@ -1122,6 +1122,10 @@ def many_small_buffers_arrive_once():
             print(f"  {path}: {len(pieces(session))} pieces, {len(verdicts(session))} answers")
             check_content(session, body)
             check_body(session, len(body))
+            if count >= 240:
+                # The number is the place of the buffer in the chain, also after an answer
+                numbers = [int(message.fields["number"]) for message in session if message.kind == BODY]
+                check(max(numbers) > 110, path, "the numbers are", numbers)
         # The agent can answer before it has read all of them
         chunks = [b"id=1'%20OR%201=1--&other=" + b"a" * size] + [b"a" * size] * 1000
         path = f"/{place}/blocked/"
@@ -1130,6 +1134,20 @@ def many_small_buffers_arrive_once():
         check(status == 406, path, "the status is", status, "for", verdicts(session))
         check_content(session, b"".join(chunks))
         check(setup.nginx.try_status(f"/{place}/after") == 200, "there is no answer")
+
+def a_run_of_buffers_leaves_half_of_the_queue():
+    # With its own fields, a message with 4090 bytes needs two segments of the queue
+    size = 4090
+    setup = Setup(configuration(server="large_client_header_buffers 4 2m;", more=buffered("2m")))
+    for count in 100, 1000:
+        path, body = f"/2m/{count}/", numbered(count * size)
+        status = in_chunks(setup.nginx, path, [body[i:i + size] for i in range(0, len(body), size)], TEXT)
+        check(status == 200, path, "the status is", status)
+        session, = setup.peer.finished(path, 1)
+        print(f"  {path}: {len(pieces(session))} pieces, {len(verdicts(session))} answers")
+        check_content(session, body)
+        check_body(session, len(body))
+        without_flags(session, WAITED)
 
 def many_headers_arrive_in_packets():
     setup = Setup(configuration(http=SOCKET + " large_client_header_buffers 32 16k;"))
@@ -1165,7 +1183,8 @@ CASES = [
     waf_observer_off_in_a_location, wrong_directives_are_refused, answers_do_not_change,
     a_stopped_reader_does_not_block, a_cancelled_thread_leaves_the_ring_usable, reload_and_kill, http2_and_slow_body,
     large_buffers_arrive_in_pieces, the_last_piece_is_examined, an_answer_between_two_pieces_ends_the_examination,
-    large_response_buffers_arrive_in_pieces, many_small_buffers_arrive_once, many_headers_arrive_in_packets, a_location_without_a_tag,
+    large_response_buffers_arrive_in_pieces, many_small_buffers_arrive_once,
+    a_run_of_buffers_leaves_half_of_the_queue, many_headers_arrive_in_packets, a_location_without_a_tag,
 ]
 runs = []
 for case in CASES:

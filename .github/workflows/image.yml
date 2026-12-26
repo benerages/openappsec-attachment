@@ -173,7 +173,7 @@ jobs:
               a_blocked_request_has_verdict_2_and_the_id_of_the_block_page only_the_blocked_request_has_an_id
               internal_redirect_gives_two_sessions a_block_of_the_response_has_flag_8 http2_and_slow_body
               large_buffers_arrive_in_pieces the_last_piece_is_examined many_small_buffers_arrive_once
-              many_headers_arrive_in_packets a_location_without_a_tag
+              a_run_of_buffers_leaves_half_of_the_queue many_headers_arrive_in_packets a_location_without_a_tag
           - name: connection
             cases: >-
               a_request_without_an_agent_is_counted a_request_over_the_limit_is_counted

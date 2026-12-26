@@ -173,6 +173,8 @@ ngx_http_cp_header_sender(
 ///         - #REQUEST_BODY
 ///         - #RESPONSE_BODY
 /// @param[in, out] session_data Session's data.
+/// @param[in, out] part_number Number of the first buffer of input. After the call, that of the first buffer that is
+/// not complete.
 /// @param[in, out] is_last_part If the last part will be saved onto this parameter.
 /// @param[in, out] num_messages_sent Number of messages sent will be saved onto this parameter.
 /// @param[in, out] next_elem_to_inspect Next NGX chain to inspect. The function can stop before the end of the
