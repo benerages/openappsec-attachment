@@ -128,7 +128,7 @@ class Container:
         with open(self.log + ".out", "wb") as out, open(self.log + ".err", "wb") as err:
             self.process = subprocess.Popen(
                 ["docker", "run", "--rm", "--init=false", "--name", self.name, "--label", LABEL, "--network", LABEL,
-                 "--memory", memory, "--tmpfs", "/tmp", *options, image, *command],
+                 "--memory", memory, "--tmpfs", "/tmp:exec", *options, image, *command],
                 stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
 
     def running(self):
@@ -173,16 +173,28 @@ class Agent:
             "exec", self.container.name, "test", "-S", "/dev/shm/check-point/cp-nano-attachment-registration",
             fails=True).returncode == 0)
 
+def pull(image):
+    """Not within the time that a container has to start"""
+    if docker("image", "inspect", image, fails=True).returncode != 0:
+        docker("pull", "-q", image, timeout=600)
+
 agents = {}
 
 def agent(configuration):
     if configuration not in agents:
         if configuration is not None and None not in helpers:
+            for image in (AGENT_IMAGE, STORAGE_IMAGE, SMARTSYNC_IMAGE):
+                pull(image)
             helpers[None] = [
                 Container("storage", STORAGE_IMAGE, "--user", "root", "--tmpfs", "/db", "--network-alias", "storage"),
                 Container("smartsync", SMARTSYNC_IMAGE, "-e", "SHARED_STORAGE_HOST=storage",
                           "--network-alias", "smartsync")]
-        agents[configuration] = Agent(configuration)
+        try:
+            agents[configuration] = Agent(configuration)
+        except Failure as failure:
+            agents[configuration] = failure
+    if isinstance(agents[configuration], Failure):
+        raise agents[configuration]
     return agents[configuration]
 
 helpers = {}
@@ -411,6 +423,7 @@ def without_flags(session, *unwanted):
 
 def without_directives_nothing_is_opened():
     conf = configuration(http="", location="waf_tag lab;")
+    pull(PUBLISHED_IMAGE)
     found = []
     for image in (PUBLISHED_IMAGE, NGINX_IMAGE):
         setup = Setup(conf, image=image)
