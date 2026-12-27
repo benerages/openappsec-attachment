@@ -191,6 +191,8 @@ serve(void *argument)
     data = malloc(65536);
     if (data == NULL) exit(1);
     take(&body, end + 4, length - (size_t)(end + 4 - head));
+    // A part of the body can come with the head
+    if (body.bytes > 0 && has_prefix(&body, "/steps")) printf("%lld part %s bytes=%llu\n", now(), path, body.bytes);
     while (!body.is_complete && (early == 0 || body.bytes < early) && (n = recv(fd, data, 65536, 0)) > 0) {
         take(&body, data, (size_t)n);
         if (has_prefix(&body, "/steps")) printf("%lld part %s bytes=%llu\n", now(), path, body.bytes);

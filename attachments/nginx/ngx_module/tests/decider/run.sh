@@ -1141,7 +1141,7 @@ def a_blocked_body_ends_the_connection_to_the_server():
         check(status == 406 and b"</html>" in content and value_of(headers, "x-event-id"), "the answer is", status, content[:100])
         got, = behind_got(path)
         check(100000 <= got[0] < 300005 and got[1] == 0, "the server got", got)
-        check(setup.nginx.statuses("/off" + path) == [406], "the log has", setup.nginx.statuses("/off" + path))
+        until(10, "the request is in the log", lambda: setup.nginx.statuses("/off" + path) == [406])
     # The verdict can come before the server is connected, and before the client has sent anything
     status = setup.nginx.upload("1", "/on/early/", GO + "early=block; at=1", Body(b"a", 100000, pieces=100, pause=0.02))[0]
     check(status == 403 and not behind_saw("/early/"), "the status is", status)
