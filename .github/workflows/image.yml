@@ -154,6 +154,16 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -fno-sanitize-recover=all \
             ring_test.c ../../ngx_cp_observer_ring.c -o ring_test -pthread
           setarch -R ./ring_test  # ThreadSanitizer needs addresses that are not random
+      - name: The ring of the verdicts, AddressSanitizer and UndefinedBehaviorSanitizer
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            ../decider/ring_test.c ../../ngx_cp_decider_ring.c ../../ngx_cp_observer_ring.c -o decider_ring_test -pthread
+          ./decider_ring_test
+      - name: The ring of the verdicts, ThreadSanitizer
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -fno-sanitize-recover=all \
+            ../decider/ring_test.c ../../ngx_cp_decider_ring.c ../../ngx_cp_observer_ring.c -o decider_ring_test -pthread
+          setarch -R ./decider_ring_test
       - name: The pause after errors
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Wno-format -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
