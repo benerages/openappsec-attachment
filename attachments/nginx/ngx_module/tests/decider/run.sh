@@ -1359,7 +1359,8 @@ def a_slow_agent_does_not_meet_the_time_of_the_client():
     setup.finish_with(passed=len(asked))
 
 def the_ring_is_full_for_a_while():
-    setup = Setup(bodies(http="proxy_request_buffering off;"))
+    # The three pauses can come one after the other, so together they take 3 s
+    setup = Setup(bodies(timeout="10s"))
     body = Body(size=30 << 20)
     asked = [("1", f"/{mode}/full/{i}", GO + "rest=1000; at=5000000", body)
              for i, mode in enumerate(("on", "off", "on"))]
