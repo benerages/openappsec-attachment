@@ -862,6 +862,37 @@ two_threads(void)
     free(ring.base);
 }
 
+static void
+the_segments_in_use_are_counted(void)
+{
+    uint32_t w;
+    uint32_t r;
+    Ring ring = new_ring(5);
+
+    for (w = 0; w < 5; w++) {
+        for (r = 0; r < 5; r++) {
+            ring.writer.write_pos = (uint16_t)w;
+            *field(&ring, 78) = (uint16_t)r;
+            *field(&ring, 76) = 0xAAAA; // the position of the writer is not loaded
+            CHECK(decider_ring_in_use(&ring.writer) == (int)(w >= r ? w - r : w + 5 - r));
+        }
+    }
+    for (r = 5; r <= 0xFFFF; r++) {
+        *field(&ring, 78) = (uint16_t)r;
+        CHECK(decider_ring_in_use(&ring.writer) == -1);
+    }
+    free(ring.base);
+
+    ring = new_ring(5);
+    CHECK(decider_ring_in_use(&ring.writer) == 0);
+    CHECK(write_bytes(&ring, pool, 1) == OBSERVER_WRITTEN);
+    CHECK(write_bytes(&ring, pool, SEGMENT + 1) == OBSERVER_WRITTEN);
+    CHECK(decider_ring_in_use(&ring.writer) == 3);
+    expect_message(&ring, pool, 1);
+    CHECK(decider_ring_in_use(&ring.writer) == 2);
+    free(ring.base);
+}
+
 #define TEST(name) { #name, name }
 
 static const struct { const char *name; void (*run)(void); } tests[] = {
@@ -882,6 +913,7 @@ static const struct { const char *name; void (*run)(void); } tests[] = {
     TEST(the_bytes_of_hello_are_fixed),
     TEST(an_answer_is_read_in_two_parts),
     TEST(an_answer_with_another_value_is_refused),
+    TEST(the_segments_in_use_are_counted),
     TEST(two_threads),
 };
 

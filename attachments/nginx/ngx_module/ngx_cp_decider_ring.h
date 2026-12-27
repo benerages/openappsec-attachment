@@ -11,6 +11,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ngx_cp_observer_ring.h"
+
 #define DECIDER_SEGMENTS 128
 #define DECIDER_BYTES 528466u
 #define DECIDER_MAX_VERDICT 1855u // the longest message of a verdict
@@ -71,6 +73,14 @@ decider_ring_init(DeciderRing *ring, void *base, size_t bytes, uint16_t segments
 ///
 int
 decider_ring_read(DeciderRing *ring, unsigned char *out, size_t size, size_t *length);
+
+///
+/// @brief Gives how many segments of the way to oas-agent are in use at the moment. Stores nothing.
+/// @param[in] ring The side of the writer.
+/// @returns 0 to N - 1, or -1 if the position of the reader is outside of the ring: then the connection has to end.
+///
+int
+decider_ring_in_use(const ObserverRing *ring);
 
 ///
 /// @brief Reads the message of a verdict.

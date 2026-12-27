@@ -5,8 +5,6 @@
 
 #include <string.h>
 
-#include "ngx_cp_observer_ring.h"
-
 #define SEGMENT_BYTES 4096u
 #define MAX_SEGMENTS 2048
 #define WRITE_POS_OFFSET 76
@@ -135,6 +133,17 @@ decider_ring_read(DeciderRing *ring, unsigned char *out, size_t size, size_t *le
     __atomic_store_n(ring_field(ring, READ_POS_OFFSET), (uint16_t)r, __ATOMIC_RELEASE);
     *length = v;
     return 1;
+}
+
+int
+decider_ring_in_use(const ObserverRing *ring)
+{
+    uint32_t segments = ring->segments;
+    uint32_t w = ring->write_pos;
+    uint32_t r = __atomic_load_n((uint16_t *)(void *)(ring->base + READ_POS_OFFSET), __ATOMIC_ACQUIRE);
+
+    if (r >= segments) return -1;
+    return (int)(w >= r ? w - r : w + segments - r);
 }
 
 static int
