@@ -16,7 +16,7 @@ load_module /usr/lib/nginx/modules/ngx_http_brotli_static_module.so;
 
 Two directives give copies of the requests, and the answers of the agent to them, to a new agent that runs beside this one: `waf_observer_socket PATH;` in `http` names its socket, and `waf_observer on;` in `http`, `server` or `location` chooses the requests. The new agent changes no answer to a client, and nginx does not wait for it. Both directives are off by default.
 
-In a location with `waf_engine rust;`, the new agent decides about the requests, and the agent of open-appsec does not get them. This is work in progress: requests with a body are answered with 503 unless the head alone lets them pass. A location without the directive works as before.
+In a location with `waf_engine rust;`, the new agent decides about the requests, and the agent of open-appsec does not get them. A location without the directive works as before.
 
 ```nginx
 waf_agent_socket /run/oas/agent.sock;   # http: the socket of the new agent
@@ -26,6 +26,13 @@ waf_agent_down pass;                    # http, server, location: pass or block,
 ```
 
 `waf_agent_down` counts if there is no verdict because the agent is not there or does not answer in time. With `pass` the request goes to the server without a verdict, with `block` the client gets 503. A request whose URI or whose header is over about 60,000 bytes is always answered with 414 or 431. `cp-nano-nginx-attachment off;` switches both agents off.
+
+The body goes to the agent while it arrives. nginx passes it on as it is configured:
+
+- With `proxy_request_buffering on`, nginx collects the body as always, and connects to the server after the verdict.
+- With `proxy_request_buffering off`, the bytes that the agent has examined go to the server at once. The end of the body stays in nginx until the verdict, and with a `Content-Length` also the last 1024 bytes, so the server gets a complete request only after it. Up to about 16 MiB that are not examined yet wait in memory for each request.
+
+An upload can be of any size. After an early verdict that lets a request pass, the rest of the body does not go to the agent any more. Of a WebSocket, only the request that opens it is examined.
 
 Changes to upstream:
 

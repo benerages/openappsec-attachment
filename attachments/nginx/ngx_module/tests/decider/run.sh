@@ -1277,7 +1277,8 @@ def a_named_location_gets_the_body_again():
         location /file/ {{ {RUST} proxy_pass http://127.0.0.1:1; error_page 502 = @again; }}
         location /only-file/ {{ {RUST} client_body_in_file_only clean; proxy_pass http://127.0.0.1:1; error_page 502 = @again; }}
         location /unread/ {{ {RUST} empty_gif; error_page 405 = @again; }}
-        location /dropped/ {{ {RUST} empty_gif; post_action @again; }}
+        location /dropped/ {{ {RUST} empty_gif; post_action @dropped; }}
+        location @dropped {{ {RUST} empty_gif; }}
         location @again {{ {RUST} rewrite ^ /again$uri break; {BEHIND} }}"""))
     count = blocked = 0
     for protocol in PROTOCOLS:
@@ -1314,6 +1315,26 @@ def a_named_location_gets_the_body_again():
         check(status == 200 and second[0].fields["flags"] == "1" and END in kinds(second), path, "gives", status, second)
         count += 2
     setup.finish_with(passed=count)
+
+def a_later_part_of_an_earlier_body_does_not_go_on():
+    """The first pass ends while the body still comes in, so the second one has only what nginx had until then"""
+    setup = Setup(configuration(more=f"""
+        location /first/ {{ {RUST} proxy_request_buffering off; proxy_pass http://127.0.0.1:1; error_page 502 = @second; }}
+        location @second {{ {RUST} rewrite ^ /second$uri break; {BEHIND} proxy_read_timeout 5s; }}"""))
+    for protocol in PROTOCOLS:
+        path = f"/first/{protocol}"
+        body = Body(size=400000, pieces=5, pause=0.3)
+        try:
+            # As without the module, the server waits for a body that never comes
+            setup.nginx.upload(protocol, path, "head=go; wait=600", body, seconds=3)
+        except (Failure, OSError):
+            pass
+        first, second = setup.peer.finished(path, 2)
+        got, = behind_got("/second" + path)
+        check(got[1] == 0 and got[0] == body_of(second)[0] < body.length, protocol, "the server got", got, second)
+        check(END in kinds(second), "the second session has no end", second)
+    if "3" not in PROTOCOLS:
+        setup.finish() # nginx waits long for a client of HTTP/3 that has left
 
 def the_path_is_the_one_of_the_client():
     setup = Setup(configuration(more=f"""
@@ -1434,13 +1455,13 @@ def measure_uploads():
             for name, peer, body in ("put", "early=pass; at=65536", Body(size=size)), ("multipart", "", multipart(size)):
                 results = []
                 for engine in "cp-nano-nginx-attachment off;", RUST:
-                    setup = Setup(bodies().replace(RUST, engine), options=["--tmpfs", "/tmp:size=2g", "--cap-add", "NET_ADMIN"],
+                    setup = Setup(bodies().replace(RUST, engine), options=["--tmpfs", "/tmp:size=2g"],
                                   memory="2g")
                     url, same = setup.nginx.curl_target(protocol)
                     if delay:
                         docker("run", "--rm", "--label", LABEL, "--memory", "64m", "--cap-add", "NET_ADMIN", "--network",
-                               f"container:{setup.nginx.name}", TC_IMAGE, "tc", "qdisc", "add", "dev", "lo", "root", "netem",
-                               "delay", f"{delay // 2}ms", "limit", "100000")
+                               f"container:{setup.nginx.name}", "alpine:3", "sh", "-c", "apk add -q iproute2-tc && "
+                               f"tc qdisc add dev lo root netem delay {delay // 2}ms limit 100000")
                     speeds = []
                     for i in range(3):
                         command = shlex.join(["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code} %{speed_upload}", *same,
@@ -1467,7 +1488,8 @@ CASES = [
     only_cleared_bytes_go_on, a_blocked_body_ends_the_connection_to_the_server,
     a_block_after_the_answer_of_the_server_sends_no_second_header, the_next_request_is_read_from_its_start,
     an_early_pass_sends_nothing_more, an_early_answer_of_the_server_passes, streams_are_not_held_back,
-    a_refused_login_reads_no_body, a_named_location_gets_the_body_again, the_path_is_the_one_of_the_client,
+    a_refused_login_reads_no_body, a_named_location_gets_the_body_again,
+    a_later_part_of_an_earlier_body_does_not_go_on, the_path_is_the_one_of_the_client,
     a_slow_agent_does_not_meet_the_time_of_the_client, the_ring_is_full_for_a_while,
     a_slow_server_does_not_fill_the_memory, the_agent_goes_in_the_middle_of_a_body, uploads_arrive_unchanged,
 ]
