@@ -17,7 +17,7 @@ typedef struct {
     uint32_t connection; ///< Number of the connection to oas-agent at the start, 0 if there was none.
     unsigned observed:1; ///< The session is counted.
     unsigned started:1; ///< The start went to the C++ agent.
-    unsigned lost:1; ///< A message did not fit into the ring.
+    unsigned lost:1; ///< A message did not fit into the ring, or was too large.
     unsigned answered:1; ///< The C++ agent has answered.
     unsigned ended:1; ///< The end of the request went to the C++ agent.
     unsigned waited:1; ///< Something could not be sent to the C++ agent at once.
@@ -67,6 +67,12 @@ void ngx_cp_observer_send(uint32_t session_id, char **fragments, const uint16_t 
 /// @param[in] session_id Session's Id.
 ///
 void ngx_cp_observer_waited(uint32_t session_id);
+
+///
+/// @brief Notes that a message about a request is larger than the C++ agent can get. Nothing more is written about it.
+/// @param[in] session_id Session's Id.
+///
+void ngx_cp_observer_refused(uint32_t session_id);
 
 ///
 /// @brief Reports an answer of the C++ agent about a request.

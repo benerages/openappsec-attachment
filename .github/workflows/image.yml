@@ -174,16 +174,19 @@ jobs:
               internal_redirect_gives_two_sessions a_block_of_the_response_has_flag_8 http2_and_slow_body
               large_buffers_arrive_in_pieces the_last_piece_is_examined many_small_buffers_arrive_once
               a_run_of_buffers_leaves_half_of_the_queue many_headers_arrive_in_packets a_location_without_a_tag
+              a_blocked_body_that_comes_later a_change_goes_into_its_buffer
           - name: connection
             cases: >-
               a_request_without_an_agent_is_counted a_request_over_the_limit_is_counted
               counters_arrive_after_a_full_ring only_workers_connect waf_observer_off_in_a_location
               wrong_directives_are_refused a_stopped_reader_does_not_block
               a_cancelled_thread_leaves_the_ring_usable reload_and_kill
+              an_answer_after_the_time_limit an_answer_of_its_own
           - name: answers
             cases: >-
               answers_do_not_change an_answer_between_two_pieces_ends_the_examination
-              large_response_buffers_arrive_in_pieces
+              large_response_buffers_arrive_in_pieces a_redirect_for_a_body_that_comes_later
+              a_verdict_that_comes_later a_long_header_value
     name: observer (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -220,7 +223,7 @@ jobs:
           attachments/nginx/ngx_module/tests/observer/run.sh none image \
             wrong_directives_are_refused only_workers_connect a_request_without_an_agent_is_counted
 
-  # Only that it builds and starts. The run with all cases is made elsewhere.
+  # It builds and starts, and one short case has no report. The run with all cases is made elsewhere.
   observer-asan:
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -240,6 +243,12 @@ jobs:
             echo "events {} http { waf_observer_socket /observer/socket; waf_observer on; }"
           } > nginx.conf
           docker run --rm --memory 4g --tmpfs /tmp -v "$PWD/nginx.conf:/etc/nginx/nginx.conf:ro" --entrypoint nginx image -t
+      - name: Run a case
+        env:
+          ROUNDS: 1
+        run: |
+          attachments/nginx/ngx_module/tests/observer/run.sh ghcr.io/benerages/openappsec-agent:1.1.38-8 image \
+            a_blocked_body_that_comes_later
 
   # A job of its own: only this one may write packages, and it runs nothing from the image.
   publish:

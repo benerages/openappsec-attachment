@@ -80,6 +80,7 @@ ngx_http_cp_reply_receiver(
 /// @returns ngx_int_t
 ///         - #NGX_OK
 ///         - #NGX_ERROR
+///         - #NGX_HTTP_REQUEST_ENTITY_TOO_LARGE The data is larger than a message can be.
 ///
 ngx_int_t
 ngx_http_cp_meta_data_sender(

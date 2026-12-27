@@ -53,6 +53,7 @@ typedef struct ngx_http_cp_session_data {
     ngx_int_t              async_processing_needed; ///< Holds if async processing is needed in filters
     ngx_int_t              body_processed; ///< Holds if request body processing is complete
     ngx_int_t              initial_async_mode; ///< Initial async mode for this request (0=sync, 1=async, -1=unset)
+    void                   **page_contexts; ///< The contexts of all modules for the block page after a request body, NULL if there is none to send.
     ngx_cp_observer_session observer; ///< What the observer knows about this session. All zero means off.
 } ngx_http_cp_session_data;
 

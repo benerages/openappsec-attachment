@@ -1,5 +1,5 @@
-// Changed in the fork benerages/openappsec-attachment: rejecting a response (ngx_http_cp_finalize_rejected_request),
-// HEAD requests.
+// Changed in the fork benerages/openappsec-attachment: rejecting a response or the body of a request
+// (ngx_http_cp_finalize_rejected_request), HEAD requests.
 // Copyright (C) 2022 Check Point Software Technologies Ltd. All rights reserved.
 
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,6 +19,7 @@
 
 #include "ngx_cp_utils.h"
 #include "ngx_http_cp_attachment_module.h"
+#include "ngx_cp_hooks.h"
 
 ///
 /// @brief Pushes a key and value into a header list.
@@ -324,13 +325,34 @@ ngx_http_cp_finalize_custom_response_request(ngx_http_request_t *request)
     write_dbg(DBG_LEVEL_DEBUG, "Custom Response sent successfully");
 
 CUSTOM_RESPONSE_OUT:
-    ngx_http_finalize_request(request, NGX_HTTP_CLOSE);
+    // nginx finalizes the request with this status, also after a filter of the request body
     return NGX_HTTP_CLOSE;
 }
 
-ngx_int_t
-ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, int is_response_phase)
+///
+/// @brief Notes that the filter of the response headers sends the block page, see #REJECTED_REQUEST_BODY.
+/// @param[in, out] request NGINX request.
+/// @returns The status with which nginx finalizes the request.
+///
+static ngx_int_t
+prepare_page(ngx_http_request_t *request)
 {
+    ngx_http_cp_session_data *session_data_p = recover_cp_session_data(request);
+    void **contexts = ngx_palloc(request->pool, sizeof(void *) * ngx_http_max_module);
+
+    if (session_data_p == NULL || contexts == NULL) return NGX_HTTP_INTERNAL_SERVER_ERROR;
+
+    ngx_memcpy(contexts, request->ctx, sizeof(void *) * ngx_http_max_module);
+    session_data_p->page_contexts = contexts;
+    request->error_page = 1; // the page does not come from a directive error_page
+    return NGX_HTTP_FORBIDDEN;
+}
+
+ngx_int_t
+ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, RejectedPlace place)
+{
+    ngx_flag_t is_header_filter = place == REJECTED_RESPONSE || place == REJECTED_REQUEST_BODY_PAGE;
+    ngx_http_cp_session_data *session_data_p;
     static u_char text_html[] = {'t', 'e', 'x', 't', '/', 'h', 't', 'm', 'l'};
     static size_t size_of_text_html = sizeof(text_html);
     ngx_int_t http_res_code, rc = NGX_OK;
@@ -359,11 +381,19 @@ ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, int is_respon
         goto CUSTOM_RES_OUT;
     }
 
-    if (is_response_phase) {
+    if (place == REJECTED_RESPONSE) {
         // The answer of the server is replaced, as in ngx_http_filter_finalize_request. Without its session,
         // this module lets the new answer pass; the cleanup of the pool frees the session.
         ngx_http_clean_header(request);
         ngx_memzero(request->ctx, sizeof(void *) * ngx_http_max_module);
+        request->headers_out.status = http_res_code;
+    } else if (place == REJECTED_REQUEST_BODY_PAGE) {
+        // The page of nginx is replaced. The modules are as they were at the verdict.
+        session_data_p = recover_cp_session_data(request);
+        ngx_http_clean_header(request);
+        ngx_memcpy(request->ctx, session_data_p->page_contexts, sizeof(void *) * ngx_http_max_module);
+        session_data_p->page_contexts = NULL;
+        request->err_status = 0;
         request->headers_out.status = http_res_code;
     }
 
@@ -395,7 +425,7 @@ ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, int is_respon
             ngx_add_event_id_to_header(request);
         }
 
-        if (is_response_phase) {
+        if (is_header_filter) {
             request->headers_out.content_length_n = 0;
             rc = ngx_http_send_header(request);
             if (rc == NGX_ERROR || rc > NGX_OK || request->header_only) goto CUSTOM_RES_OUT;
@@ -404,9 +434,16 @@ ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, int is_respon
         }
 
         request->keepalive = 1;
+        if (place == REJECTED_REQUEST_BODY && request->method == NGX_HTTP_HEAD && request->request_body->rest != 0) {
+            // The next request begins after the whole body. After an answer with a body, the filter of the response
+            // body ends the connection in any case.
+            request->keepalive = 0;
+        }
         rc = NGX_HTTP_TEMPORARY_REDIRECT;
         goto CUSTOM_RES_OUT;
     }
+
+    if (place == REJECTED_REQUEST_BODY) return prepare_page(request);
 
     ngx_add_event_id_to_header(request);
 
@@ -480,7 +517,8 @@ ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, int is_respon
     }
 
 CUSTOM_RES_OUT:
-    if (is_response_phase) {
+    if (place == REJECTED_REQUEST_BODY) return rc;
+    if (is_header_filter) {
         // In a header filter the caller finalizes the request, and only once
         if (!request->header_sent || (rc != NGX_OK && rc != NGX_AGAIN)) return NGX_ERROR;
 
@@ -940,6 +978,14 @@ ngx_http_cp_header_modifier(
     return NGX_OK;
 }
 
+/// @brief Gives the number of the buffer that a modification of a body is about.
+static ngx_uint_t
+get_part_number(const ngx_http_cp_modification_list *modification)
+{
+    if (modification->part_number == NGX_CONF_UNSET) return modification->modification.orig_buff_index;
+    return modification->part_number;
+}
+
 ngx_int_t
 ngx_http_cp_body_modifier(
     ngx_chain_t *body_chain,
@@ -967,7 +1013,7 @@ ngx_http_cp_body_modifier(
         ngx_uint_t modification_count = 0;
         ngx_http_cp_modification_list *temp_mod = curr_modification;
 
-        while (temp_mod != NULL && temp_mod->modification.orig_buff_index == cur_body_chunk 
+        while (temp_mod != NULL && get_part_number(temp_mod) == cur_body_chunk
                 && modification_count < MAX_MODIFICATIONS_PER_CHUNK) {
             modifications_for_chunk[modification_count] = temp_mod;
             modification_count++;

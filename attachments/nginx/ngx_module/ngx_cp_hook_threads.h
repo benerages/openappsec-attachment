@@ -48,6 +48,7 @@ struct ngx_http_cp_event_thread_ctx_t
     ngx_http_cp_modification_list *modifications; ///< Context's modification.
     ngx_str_t waf_tag; ///< WAF tag value for the location block.
     ngx_uint_t filter_mode:1; ///< Filter mode: SYNC_FILTER or ASYNC_FILTER.
+    ngx_uint_t is_end_open:1; ///< The last part of the response was sent, but not yet its end.
 };
 
 ///
@@ -180,9 +181,24 @@ void * ngx_http_cp_res_header_filter_thread(void *_ctx);
 /// Modifies _ctx res to the following values:
 ///      - #NGX_OK
 ///      - #NGX_ERROR
+/// If the verdict is TRAFFIC_VERDICT_DELAYED, the caller waits for it. Then, with is_end_open, the caller runs
+/// ngx_http_cp_res_end_transaction_thread.
 /// @return NULL.
 ///
 void * ngx_http_cp_res_body_filter_thread(void *_ctx);
+
+///
+/// @brief Sends end response transmission to the attachment's service.
+/// @details Communicates with the attachment service by sending the end of the response to the attachment's service
+/// and modifies _ctx by the received response.
+/// @note _ctx needs to be properly initialized by init_thread_ctx().
+/// @param[in, out] _ctx is of type ngx_http_cp_event_thread_ctx_t.
+/// Modifies _ctx res to the following values:
+///      - #NGX_OK
+///      - #NGX_ERROR
+/// @return NULL.
+///
+void * ngx_http_cp_res_end_transaction_thread(void *_ctx);
 
 ///
 /// @brief Sends a request to the attachment's service to update the earlier provided "WAIT" verdict.
