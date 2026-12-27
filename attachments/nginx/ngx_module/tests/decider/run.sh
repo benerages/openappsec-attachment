@@ -27,6 +27,9 @@ trap 'exit 1' INT TERM
 cc -std=c11 -Wall -Wextra -Werror -O2 -static "$here/peer.c" "$here/../../ngx_cp_decider_ring.c" \
   "$here/../../ngx_cp_observer_ring.c" -o "$dir/peer"
 cc -std=c11 -Wall -Wextra -Werror -O2 -static "$here/behind.c" -o "$dir/behind" -pthread
+# It works in nginx with any libc, so it is linked with none
+cc -std=c11 -Wall -Wextra -Werror -O2 -ffreestanding -fno-stack-protector -fPIC -shared -nostdlib \
+  "$here/late.c" -o "$dir/late.so"
 mkdir "$dir/tls"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=a.example.com \
   -keyout "$dir/tls/key.pem" -out "$dir/tls/cert.pem" 2>/dev/null
@@ -83,8 +86,10 @@ def report_options():
     folder = os.path.join(ASAN_DIR, str(len(os.listdir(ASAN_DIR))))
     os.mkdir(folder)
     os.chmod(folder, 0o777)
+    # The library of late.c comes before the one of AddressSanitizer
     return ["-v", f"{folder}:/asan", "-e",
-            "ASAN_OPTIONS=halt_on_error=0:suppress_equal_pcs=0:detect_odr_violation=0:log_path=/asan/report"]
+            "ASAN_OPTIONS=halt_on_error=0:suppress_equal_pcs=0:detect_odr_violation=0:verify_asan_link_order=0:"
+            "log_path=/asan/report"]
 
 class Container:
     count = 0
@@ -925,6 +930,12 @@ def an_old_worker_gives_its_place_back():
         check(setup.peer.ended() == 1, "there are more ends")
     setup.finish()
 
+def the_end_of_a_worker_waits_for_the_registration_thread():
+    setup = Setup(options=["-v", f"{DIR}/late.so:/late.so:ro", "-e", "LD_PRELOAD=/late.so"])
+    setup.finish()
+    events = re.findall(r"late: (.*)", setup.nginx.read())
+    check(events == ["the thread goes on", "a module is unloaded"], "the events are", events)
+
 def a_client_that_leaves_frees_everything():
     setup = Setup()
     for protocol in PROTOCOLS:
@@ -1544,7 +1555,7 @@ CASES = [
     other_requests_go_on, too_long_is_refused, satisfy_any_does_not_skip_the_check, error_page_does_not_replace_the_answer,
     an_answer_is_not_stored, a_further_pass_is_a_session, a_pass_after_the_answer_ends, new_requests_wait_for_the_greeting,
     a_reload_keeps_the_waiting_requests,
-    an_old_worker_gives_its_place_back, a_client_that_leaves_frees_everything,
+    an_old_worker_gives_its_place_back, the_end_of_a_worker_waits_for_the_registration_thread, a_client_that_leaves_frees_everything,
     an_answer_that_is_not_valid_ends_the_connection, many_verdicts_at_once, an_old_agent_is_logged_once,
     rust_sites_need_no_cpp_agent, without_the_engine_nothing_is_opened, the_numbers_add_up,
     a_body_waits_for_its_verdict, the_end_of_a_stream_can_come_on_its_own, a_field_after_a_file_is_examined,

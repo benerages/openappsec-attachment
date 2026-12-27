@@ -96,7 +96,7 @@ ngx_int_t isIpcReady();
 void init_attachment_registration_thread();
 
 ///
-/// @brief Cancels registration thread and reset attachment registration status.
+/// @brief Cancels registration thread, waits for its end and reset attachment registration status.
 ///
 void reset_attachment_registration();
 

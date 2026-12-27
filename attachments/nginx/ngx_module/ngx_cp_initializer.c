@@ -178,7 +178,10 @@ init_global_logging_data()
     logging_data.fd = ngx_stderr;
 }
 
+#define REGISTRATION_THREAD_END_TIMEOUT_SEC 1
+
 static pthread_t registration_thread;
+static int is_registration_thread_started = 0; // Only the main thread of the worker uses it.
 
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -268,15 +271,30 @@ init_attachment_registration_thread()
     int result = pthread_create(&registration_thread, NULL, register_workers, NULL);
     if (result != 0) {
         write_dbg(DBG_LEVEL_INFO, "Failed to create thread");
+        return;
     }
+    is_registration_thread_started = 1;
 }
 
 void
 reset_attachment_registration()
 {
-    int result = pthread_cancel(registration_thread);
-    if (result != 0) {
-        write_dbg(DBG_LEVEL_INFO, "Failed to cancel thread %d", result);
+    if (is_registration_thread_started) {
+        struct timespec end = {0};
+        int result = pthread_cancel(registration_thread);
+        if (result != 0) {
+            write_dbg(DBG_LEVEL_INFO, "Failed to cancel thread %d", result);
+        }
+
+        // nginx unloads the module after this, so the thread ends first. Each place where it waits can be cancelled,
+        // so this is short. The limit is only for safety.
+        clock_gettime(CLOCK_REALTIME, &end);
+        end.tv_sec += REGISTRATION_THREAD_END_TIMEOUT_SEC;
+        result = pthread_timedjoin_np(registration_thread, NULL, &end);
+        if (result != 0) {
+            write_dbg(DBG_LEVEL_WARNING, "The registration thread has not ended: %s", strerror(result));
+        }
+        is_registration_thread_started = 0;
     }
     set_need_registration(NOT_REGISTERED);
 }
