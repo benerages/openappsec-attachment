@@ -17,7 +17,7 @@
 /// X-Peer: head=go|pass|block|none; end=pass|block|none; wait=MS; status=N; form=N; flags=N; retry=N; title=, text= and
 /// location= with %XX for any byte; gather=N keeps the verdict until N requests wait; bad=NAME sends something that is
 /// not allowed, see send_bad. Without it, or without a name in it: head=pass, end=pass, status=403.
-/// For the body: clear=N clears up to N bytes, and more=MS after that time all that has come. Without it, everything is
+/// For the body: clear=N clears up to N bytes, and more=MS after that time what has come by then. Without it, everything is
 /// cleared at once. early=pass|block with at=N decides after N bytes; find=TEXT blocks if the text is anywhere in the
 /// body; later=MS waits before the verdict at the end; rest=MS with at=N does not read for so long after N bytes, but
 /// shows that it is there; leave=N ends the connection after N bytes; sum=0 makes no checksum, for measurements.
@@ -84,6 +84,7 @@ typedef struct {
     int gathers;
     uint64_t cleared;
     int64_t clear_at; ///< When everything is cleared that had to wait.
+    uint64_t clear_limit; ///< What had come then.
     uint32_t crc;
     char tail[256]; ///< The last bytes of the body, for a text that begins in one piece and ends in the next.
     size_t tail_length;
@@ -431,7 +432,8 @@ clear_body(Session *session)
     size_t length;
 
     if (session->due[0] != NEVER || session->is_early || mode == SILENT) return;
-    if (session->clear_at <= now()) limit = UINT64_MAX;
+    if (session->clear_at <= now() && session->clear_limit == 0) session->clear_limit = session->body;
+    if (session->clear_limit > limit) limit = session->clear_limit;
     if (cleared > limit) cleared = limit;
     if (cleared <= session->cleared) return;
     length = make_verdict(out, session->number, DECIDER_STEP_CLEARED, DECIDER_CONTINUE, cleared);

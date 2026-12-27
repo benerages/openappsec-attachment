@@ -1358,6 +1358,51 @@ def a_slow_agent_does_not_meet_the_time_of_the_client():
     check([a[0] for a in answers] == [200] * len(asked), "the statuses are", [a[0] for a in answers])
     setup.finish_with(passed=len(asked))
 
+class Stopped:
+    """The only worker stands still, so everything that comes meanwhile is there in one round of its events"""
+    def __init__(self, nginx):
+        self.nginx, (self.worker,) = nginx, nginx.workers()
+
+    def __enter__(self):
+        docker("exec", self.nginx.name, "sh", "-c", f"kill -STOP {self.worker}")
+
+    def __exit__(self, *failure):
+        docker("exec", self.nginx.name, "sh", "-c", f"kill -CONT {self.worker}")
+
+def begin_upload(s, path, peer, length, body):
+    s.sendall(f"POST {path} HTTP/1.1\r\nHost: a.example.com\r\nX-Peer: {peer}\r\nContent-Length: {length}\r\n\r\n".encode() + body)
+
+def a_client_that_stops_meets_its_time():
+    setup = Setup(bodies(http="client_body_timeout 4s;"))
+    data = CHUNK * 5
+    for i in range(3):
+        with setup.nginx.connect(10) as s:
+            path = f"/steps/stops/{i}"
+            begin_upload(s, "/off" + path, GO + "clear=4000000; more=2000", 10 << 20, data[:4070000])
+            until(2, "the cleared bytes are at the server", lambda: 4000000 in parts_at_server(path))
+            # The rest is cleared together with bytes that are new, and then the client sends nothing more
+            with Stopped(setup.nginx):
+                s.sendall(data[4070000:4300000])
+                time.sleep(2)
+            # nginx ends a connection without an answer if it is the client that does nothing
+            check(s.recv(1) == b"", "there is an answer")
+            until(5, "the request is in the log", lambda: setup.nginx.statuses("/off" + path) == [408])
+    setup.finish_with(aborted=3)
+
+def an_answered_connection_ends_in_time():
+    setup = Setup(bodies(http="lingering_timeout 1s;"))
+    before = len(descriptors(setup.nginx))
+    with setup.nginx.connect(10) as s:
+        begin_upload(s, "/off/early/100000/1000", GO + "later=6000", 200000, CHUNK[:150000])
+        until(2, "the request is at the server", lambda: behind_saw("/early/100000/1000"))
+        # The end of the body and the answer of the server come together, and the client keeps its connection
+        with Stopped(setup.nginx):
+            s.sendall(CHUNK[150000:200000])
+            time.sleep(2)
+        check(read_answer(s)[0] == 503, "the answer is wrong")
+        until(4, "nginx closes the connection", lambda: len(descriptors(setup.nginx)) <= before)
+    setup.finish_with(passed=1)
+
 def the_ring_is_full_for_a_while():
     # The three pauses can come one after the other, so together they take 3 s
     setup = Setup(bodies(timeout="10s"))
@@ -1508,7 +1553,8 @@ CASES = [
     an_early_pass_sends_nothing_more, an_early_answer_of_the_server_passes, streams_are_not_held_back,
     a_refused_login_reads_no_body, a_named_location_gets_the_body_again,
     a_later_part_of_an_earlier_body_does_not_go_on, the_path_is_the_one_of_the_client,
-    a_slow_agent_does_not_meet_the_time_of_the_client, the_ring_is_full_for_a_while,
+    a_slow_agent_does_not_meet_the_time_of_the_client, a_client_that_stops_meets_its_time,
+    an_answered_connection_ends_in_time, the_ring_is_full_for_a_while,
     a_slow_server_does_not_fill_the_memory, the_agent_goes_in_the_middle_of_a_body, uploads_arrive_unchanged,
 ]
 # These need much memory or much time, so they only run by their names

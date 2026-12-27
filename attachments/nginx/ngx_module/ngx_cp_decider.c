@@ -833,6 +833,9 @@ handle_still(ngx_event_t *event)
     Decision *d = (Decision *)(void *)((char *)event - offsetof(Decision, still));
     ngx_event_t *read = d->request->connection->read;
 
+    // After the end of the request, the timer is the one of the closing connection. And what has waited can have gone on
+    // since the event was posted, so that it is the turn of the client again.
+    if (d->request->done || (!d->body.end_seen && d->body.unread == NULL)) return;
     if (!ngx_cp_decider_is_final(d) && read->timer_set) ngx_del_timer(read);
 }
 

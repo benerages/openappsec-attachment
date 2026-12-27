@@ -8,7 +8,7 @@
 /// bytes=, complete=0 or 1, crc=. The CRC-32 is the one of zlib.crc32 of Python. A body has a Content-Length, or it is
 /// chunked. All requests get "ok" and their path, but these beginnings of the path have a meaning:
 ///   /upgrade   the status 101, and then every byte back
-///   /early/N   503 with Retry-After after N bytes of the body, and the rest is not read
+///   /early/N   503 with Retry-After after N bytes of the body, and the rest is not read; /early/N/MS waits before it
 ///   /both      the head of the answer and the line "first" come at once, and the rest after the whole body
 ///   /events    an event stream: 5 events with a pause of 200 ms, each with a line "event" here
 ///   /slowly    reads 64 KiB, and then waits for 4 ms
@@ -152,10 +152,12 @@ serve(void *argument)
     char *head = calloc(1, HEAD_BYTES + 1);
     char *end = NULL;
     char *path;
+    char *rest;
     char *header;
     char answer[256];
     size_t length = 0;
     unsigned long long early = 0;
+    unsigned long early_pause = 0;
     Body body = { .fd = fd, .crc = 0xFFFFFFFFu };
     char *data;
     ssize_t n;
@@ -187,7 +189,10 @@ serve(void *argument)
 
         send(fd, first, sizeof(first) - 1, MSG_NOSIGNAL);
     }
-    if (has_prefix(&body, "/early/")) early = strtoull(path + 7, NULL, 10);
+    if (has_prefix(&body, "/early/")) {
+        early = strtoull(path + 7, &rest, 10);
+        if (*rest == '/') early_pause = strtoul(rest + 1, NULL, 10);
+    }
     data = malloc(65536);
     if (data == NULL) exit(1);
     take(&body, end + 4, length - (size_t)(end + 4 - head));
@@ -200,6 +205,7 @@ serve(void *argument)
     }
     free(data);
     if (early > 0) {
+        usleep((useconds_t)early_pause * 1000);
         n = snprintf(answer, sizeof(answer), "HTTP/1.1 503 Busy\r\nRetry-After: 7\r\nConnection: close\r\n"
             "Content-Length: 5\r\n\r\nbusy\n");
         send(fd, answer, (size_t)n, MSG_NOSIGNAL);
