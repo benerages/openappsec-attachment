@@ -157,7 +157,7 @@ jobs:
       - name: The pause after errors
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Wno-format -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-            failing_state_test.c -o failing_state_test
+            ../module/failing_state_test.c -o failing_state_test
           ./failing_state_test
 
   # Copies of the requests for oas-agent: the module with the C++ agent and with a peer that reads the ring.
@@ -236,7 +236,7 @@ jobs:
         with:
           persist-credentials: false
       - run: docker logout
-      - run: docker build -f attachments/nginx/ngx_module/tests/observer/Dockerfile.asan -t image .
+      - run: docker build -f attachments/nginx/ngx_module/tests/module/Dockerfile.asan -t image .
       - name: nginx reads the directives
         run: |
           {
