@@ -326,6 +326,15 @@ ngx_http_cp_req_body_filter_thread(void *_ctx)
     return NULL;
 }
 
+///
+/// @brief Checks if the nano service has already given a verdict that ends the request.
+///
+static ngx_int_t
+is_blocking_verdict(ServiceVerdict verdict)
+{
+    return verdict == TRAFFIC_VERDICT_DROP || verdict == TRAFFIC_VERDICT_CUSTOM_RESPONSE;
+}
+
 void *
 ngx_http_cp_req_end_transaction_thread(void *_ctx)
 {
@@ -340,6 +349,7 @@ ngx_http_cp_req_end_transaction_thread(void *_ctx)
             "Failed to send request end data to the nano service. Session ID: %d",
             session_data_p->session_id
         );
+        if (is_blocking_verdict(session_data_p->verdict)) return NULL;
         handle_inspection_failure(inspection_failure_weight, fail_mode_verdict, session_data_p);
         if (fail_mode_verdict == NGX_OK) {
             THREAD_CTX_RETURN_NEXT_FILTER();
@@ -602,6 +612,7 @@ ngx_http_cp_res_end_transaction_thread(void *_ctx)
             "Failed to send response end data to the nano service. Session ID: %d",
             session_data_p->session_id
         );
+        if (is_blocking_verdict(session_data_p->verdict)) return NULL;
         handle_inspection_failure(inspection_failure_weight, fail_mode_verdict, session_data_p);
         if (fail_mode_verdict == NGX_OK) {
             THREAD_CTX_RETURN_NEXT_FILTER();

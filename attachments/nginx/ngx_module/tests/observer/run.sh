@@ -1406,7 +1406,7 @@ def a_redirect_for_a_body_that_comes_later():
                 rest = after.replace(b"next", b"rest/next") + b"a" * 70000
                 _, data = send(method, path, [body], pause, len(body + rest), rest)
                 check(data == b"", path, "there is another answer", data)
-    check(not setup.peer.sessions("/rest/next"), "the rest of a body became a request")
+    check(not setup.peer.sessions("/rest/next"), "there is a session with another path")
     check(workers and nginx.workers() == workers, "the workers have changed")
 
 def an_answer_of_its_own():
@@ -1448,6 +1448,52 @@ def a_verdict_that_comes_later():
         check(flags(session) & BLOCKED_RESPONSE and session[-1].fields["verdict"] == "2",
               path, "done is", session[-1].fields)
     check(workers and nginx.workers() == workers, "the workers have changed")
+
+def check_blocked_response(nginx, path, host):
+    """nginx can end the connection without an answer. The content is so long that nginx sends it at once"""
+    path += "a" * 3000
+    data = exchange(nginx, f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode(), [], 0)
+    check(b"ok GET" not in data, path[:40], "the answer is", data[:300])
+
+def a_verdict_after_a_question_that_was_not_sent():
+    setup = Setup(agent="patient", replies=True)
+    nginx, host = setup.nginx, "response.example.com"
+    until(60, "the rule is there", lambda: nginx.try_status(ATTACK, host) == 406)
+    workers = nginx.workers()
+    for path, status in ("/replies/later-request-blocked/", 406), ("/replies/later-refused-request-blocked/", 406), \
+            ("/replies/later-refused-request/", 200):
+        found, headers, content = nginx.request("POST", path, b"a=1", host, FORM)
+        content = without_chunks(headers, content)
+        check(found == status and (b"ok POST" in content) == (status == 200), path, "the answer is", found, content)
+    check_blocked_response(nginx, "/replies/later-refused-blocked/", host)
+    check(workers and nginx.workers() == workers, "the workers have changed")
+
+def a_blocking_verdict_counts_without_the_end():
+    # The content of a file is one buffer, which is also the last one
+    file = "location /replies/blocked-response { waf_observer on; root /observer; try_files /page =404; }"
+    setup = Setup(configuration(more=file), agent="patient", replies=True)
+    with open(os.path.join(setup.folder, "page"), "w") as page:
+        page.write("ok GET\n" * 500)
+    nginx, host = setup.nginx, "response.example.com"
+    until(60, "the rule is there", lambda: nginx.try_status(ATTACK, host) == 406)
+    workers = nginx.workers()
+    for name in "blocked", "blocked-refused", "blocked-slow":
+        path = f"/replies/{name}/"
+        status, headers, content = nginx.request("POST", path, b"a=1", host, FORM)
+        check(status == 406 and event_id(headers) == REPLY_ID, path, "the answer is", status, content)
+    for name in "blocked-response", "blocked-response-refused", "blocked-response-slow":
+        check_blocked_response(nginx, f"/replies/{name}/", host)
+    check(workers and nginx.workers() == workers, "the workers have changed")
+
+def without_an_answer_to_the_end_the_fail_mode_counts():
+    for name, expected in ("patient", 200), ("closed", 403):
+        setup = Setup(agent=name, replies=True)
+        path = "/replies/end-lost/"
+        for pause in 0, 0.2:
+            status, _, _ = split_answer(exchange(
+                setup.nginx, post_head(path, "a.example.com", "Connection: close", length=3), [b"a=1"], pause, seconds=10))
+            check(status == expected, name, "the status is", status)
+        setup.remove()
 
 def a_change_goes_into_its_buffer():
     # The server behind keeps the bodies in files
@@ -1542,6 +1588,8 @@ CASES = [
     a_run_of_buffers_leaves_half_of_the_queue, many_headers_arrive_in_packets, a_location_without_a_tag,
     a_blocked_body_that_comes_later, a_redirect_for_a_body_that_comes_later, an_answer_of_its_own,
     a_verdict_that_comes_later, a_change_goes_into_its_buffer, an_answer_after_the_time_limit, a_long_header_value,
+    a_verdict_after_a_question_that_was_not_sent, a_blocking_verdict_counts_without_the_end,
+    without_an_answer_to_the_end_the_fail_mode_counts,
 ]
 runs = []
 for case in CASES:

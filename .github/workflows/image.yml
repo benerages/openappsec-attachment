@@ -186,7 +186,8 @@ jobs:
             cases: >-
               answers_do_not_change an_answer_between_two_pieces_ends_the_examination
               large_response_buffers_arrive_in_pieces a_redirect_for_a_body_that_comes_later
-              a_verdict_that_comes_later a_long_header_value
+              a_verdict_that_comes_later a_long_header_value a_verdict_after_a_question_that_was_not_sent
+              a_blocking_verdict_counts_without_the_end without_an_answer_to_the_end_the_fail_mode_counts
     name: observer (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 60

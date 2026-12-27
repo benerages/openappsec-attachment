@@ -10,7 +10,12 @@
 ///   later, later-end                           the verdict about a piece of the response, or about its end, comes when
 ///                                              the module asks for the second time
 ///   later-request                              the same for a piece of the body of the request
-///   later-blocked, later-end-blocked           this verdict blocks
+///   later-blocked, later-end-blocked, later-request-blocked
+///                                              this verdict blocks
+///   later-refused-<...>                        the same, but the first question cannot be sent
+///   blocked, blocked-response                  the verdict about a piece of a body blocks
+///   blocked-<...>refused, blocked-<...>slow    the same, but the end after it cannot be sent, or only after some time
+///   end-lost                                   the answer to the end of the request cannot be read
 ///   change-<n>                                 the word [here] before the content of buffer n of the request
 /// It uses no library, because the one of nginx can be another one than the one of the compiler.
 #define _GNU_SOURCE
@@ -21,6 +26,8 @@
 
 #define NEXT_LIBRARY ((void *)-1)
 #define MAX_OPEN 4096
+#define MESSAGE_TOO_LARGE (-2) ///< What the queue says about a message that never fits.
+#define LONG_TIME 11 ///< Seconds. The module does not wait so long with the configuration "patient" of run.sh.
 #define VISIBLE __attribute__((visibility("default")))
 
 extern void *dlsym(void *handle, const char *name);
@@ -89,36 +96,6 @@ begin(uint32_t number, const char *uri, unsigned size)
     for (i = 0; at < size && uri[at] != '/' && i < sizeof(name) - 1; ) name[i++] = uri[at++];
     name[i] = 0;
     session = number;
-}
-
-VISIBLE int
-sendChunkedData(SharedMemoryIPC *ipc, const uint16_t *sizes, const char **parts, const uint8_t count)
-{
-    static int (*next)(SharedMemoryIPC *, const uint16_t *, const char **, const uint8_t);
-    static const uint16_t delayed = REQUEST_DELAYED_VERDICT;
-    const char *question[2];
-    uint16_t kind;
-    uint32_t number;
-    int result;
-
-    if (next == 0) *(void **)&next = dlsym(NEXT_LIBRARY, "sendChunkedData");
-    if (count < 2) return next(ipc, sizes, parts, count);
-    copy((char *)&kind, parts[0], sizeof(kind));
-    copy((char *)&number, parts[1], sizeof(number));
-    if (session != 0 && number == session && begins_with("later") && (kind == RESPONSE_BODY || kind == RESPONSE_END)) {
-        // After its verdict about a response, the C++ agent gives no further one. So it only gets a question.
-        question[0] = (const char *)&delayed;
-        question[1] = parts[1];
-        result = next(ipc, sizes, question, 2);
-    } else {
-        result = next(ipc, sizes, parts, count);
-    }
-    if (result != 0) return result;
-    if (kind == REQUEST_START) begin(number, parts[2 + URI_DATA], sizes[2 + URI_DATA]);
-    if (session == 0 || number != session || end == MAX_OPEN) return result;
-    numbers[end] = kind == REQUEST_BODY ? (uint8_t)parts[3][0] : 0;
-    kinds[end++] = kind;
-    return result;
 }
 
 static uint16_t
@@ -193,6 +170,26 @@ changing_answer(HttpReplyFromService *reply, uint8_t number)
     return (uint16_t)(data->data + sizeof(text) - answer);
 }
 
+/// @brief Does what the name of the session says about a message that is not sent yet.
+/// @returns What the module gets instead of the message, 0 if it is sent.
+static int
+hold_message(uint16_t kind)
+{
+    static unsigned (*wait)(unsigned);
+
+    if (kind == REQUEST_DELAYED_VERDICT && asked == 0 && begins_with("later-refused")) {
+        asked = 1;
+        return MESSAGE_TOO_LARGE;
+    }
+    if (!begins_with("blocked") || kind != (begins_with("blocked-response") ? RESPONSE_END : REQUEST_END)) return 0;
+    if (ends_with("refused")) return MESSAGE_TOO_LARGE;
+    if (ends_with("slow")) {
+        if (wait == 0) *(void **)&wait = dlsym(NEXT_LIBRARY, "sleep");
+        wait(LONG_TIME);
+    }
+    return 0;
+}
+
 /// @brief Gives the size of another answer to a message, 0 if the answer stays as it is.
 static uint16_t
 other_answer(HttpReplyFromService *reply, uint16_t kind, uint8_t number)
@@ -206,8 +203,13 @@ other_answer(HttpReplyFromService *reply, uint16_t kind, uint8_t number)
     if (kind == REQUEST_BODY && begins_with("moved")) return redirecting_answer(reply);
     if (kind == REQUEST_END && is_name("custom-end")) return custom_answer(reply);
 
+    if (begins_with("blocked")) {
+        return kind == (begins_with("blocked-response") ? RESPONSE_BODY : REQUEST_BODY) ? blocking_answer(reply) : 0;
+    }
+
     if (begins_with("later")) {
-        held = begins_with("later-request") ? REQUEST_BODY : begins_with("later-end") ? RESPONSE_END : RESPONSE_BODY;
+        held = begins_with("later-request") || begins_with("later-refused-request") ? REQUEST_BODY :
+            begins_with("later-end") ? RESPONSE_END : RESPONSE_BODY;
         if (kind != held && kind != REQUEST_DELAYED_VERDICT) return 0;
         if (kind == REQUEST_DELAYED_VERDICT && asked > 0 && ends_with("blocked")) return blocking_answer(reply);
         reply->verdict = asked == 0 ? TRAFFIC_VERDICT_DELAYED : TRAFFIC_VERDICT_INSPECT;
@@ -218,6 +220,40 @@ other_answer(HttpReplyFromService *reply, uint16_t kind, uint8_t number)
     if (!begins_with(change)) return 0;
     for (i = sizeof(change) - 1; name[i] >= '0' && name[i] <= '9'; i++) wanted = wanted * 10 + (unsigned)(name[i] - '0');
     return kind == REQUEST_BODY && bodies == wanted ? changing_answer(reply, number) : 0;
+}
+
+VISIBLE int
+sendChunkedData(SharedMemoryIPC *ipc, const uint16_t *sizes, const char **parts, const uint8_t count)
+{
+    static int (*next)(SharedMemoryIPC *, const uint16_t *, const char **, const uint8_t);
+    static const uint16_t delayed = REQUEST_DELAYED_VERDICT;
+    const char *question[2];
+    uint16_t kind;
+    uint32_t number;
+    int result;
+
+    if (next == 0) *(void **)&next = dlsym(NEXT_LIBRARY, "sendChunkedData");
+    if (count < 2) return next(ipc, sizes, parts, count);
+    copy((char *)&kind, parts[0], sizeof(kind));
+    copy((char *)&number, parts[1], sizeof(number));
+    if (session != 0 && number == session) {
+        result = hold_message(kind);
+        if (result != 0) return result;
+    }
+    if (session != 0 && number == session && begins_with("later") && (kind == RESPONSE_BODY || kind == RESPONSE_END)) {
+        // After its verdict about a response, the C++ agent gives no further one. So it only gets a question.
+        question[0] = (const char *)&delayed;
+        question[1] = parts[1];
+        result = next(ipc, sizes, question, 2);
+    } else {
+        result = next(ipc, sizes, parts, count);
+    }
+    if (result != 0) return result;
+    if (kind == REQUEST_START) begin(number, parts[2 + URI_DATA], sizes[2 + URI_DATA]);
+    if (session == 0 || number != session || end == MAX_OPEN) return result;
+    numbers[end] = kind == REQUEST_BODY ? (uint8_t)parts[3][0] : 0;
+    kinds[end++] = kind;
+    return result;
 }
 
 VISIBLE int
@@ -238,6 +274,7 @@ receiveData(SharedMemoryIPC *ipc, uint16_t *size, const char **data)
         return result;
     }
     is_ours = 1;
+    if (kinds[first] == REQUEST_END && is_name("end-lost")) return -1;
     other = other_answer(reply, kinds[first], numbers[first]);
     if (other == 0) return result;
     *size = other;
