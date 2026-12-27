@@ -80,6 +80,7 @@ ngx_http_cp_reply_receiver(
 /// @returns ngx_int_t
 ///         - #NGX_OK
 ///         - #NGX_ERROR
+///         - #NGX_HTTP_REQUEST_ENTITY_TOO_LARGE The data is larger than a message can be.
 ///
 ngx_int_t
 ngx_http_cp_meta_data_sender(
@@ -173,9 +174,13 @@ ngx_http_cp_header_sender(
 ///         - #REQUEST_BODY
 ///         - #RESPONSE_BODY
 /// @param[in, out] session_data Session's data.
+/// @param[in, out] part_number Number of the first buffer of input. After the call, that of the first buffer that is
+/// not complete.
 /// @param[in, out] is_last_part If the last part will be saved onto this parameter.
 /// @param[in, out] num_messages_sent Number of messages sent will be saved onto this parameter.
-/// @param[in, out] next_elem_to_inspect Next NGX chain to inspect.
+/// @param[in, out] next_elem_to_inspect Next NGX chain to inspect. The function can stop before the end of the
+/// chain, and is called again with the rest after the verdict.
+/// @param[in, out] next_offset Bytes of the first buffer of the chain that were sent before.
 /// @param[in] filter_mode Whether to use async mode (ASYNC_FILTER) or sync mode (SYNC_FILTER).
 /// @returns ngx_int_t
 ///         - #NGX_OK
@@ -190,6 +195,7 @@ ngx_http_cp_body_sender(
     ngx_int_t *is_last_part,
     ngx_uint_t *num_messages_sent,
     ngx_chain_t **next_elem_to_inspect,
+    size_t *next_offset,
     ngx_uint_t filter_mode
 );
 

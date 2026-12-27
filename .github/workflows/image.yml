@@ -162,3 +162,75 @@ jobs:
             docker tag image "$IMAGE:$tag"
             docker push "$IMAGE:$tag"
           done
+
+  # The module with the newest C++ agent. Only for pull requests and pushes: the schedule builds the newest tag.
+  module:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: messages
+            scripts: true
+            cases: >-
+              a_post_has_its_body http2_and_slow_body large_buffers_arrive_in_pieces the_last_piece_is_examined
+              an_answer_between_two_pieces_ends_the_examination large_response_buffers_arrive_in_pieces
+              many_small_buffers_arrive_once a_run_of_buffers_leaves_half_of_the_queue many_headers_arrive_in_packets
+              the_tag_of_a_location a_change_goes_into_its_buffer a_long_header_value
+          - name: answers
+            cases: >-
+              answers_do_not_change requests_pass_while_the_agent_stands_still a_reload_under_load
+              a_blocked_body_that_comes_later a_redirect_for_a_body_that_comes_later an_answer_of_its_own
+              a_verdict_that_comes_later an_answer_after_the_time_limit a_verdict_after_a_question_that_was_not_sent
+              a_blocking_verdict_counts_without_the_end without_an_answer_to_the_end_the_fail_mode_counts
+    name: module (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      AGENT: ghcr.io/benerages/openappsec-agent:1.1.38-8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker logout
+      - run: docker build -f docker/nginx/Dockerfile -t image .
+      - name: An attack is blocked
+        if: matrix.scripts
+        run: .github/scripts/smoke-test.sh "$AGENT" image http3
+      - name: Block pages
+        if: matrix.scripts
+        run: .github/scripts/block-page-test.sh "$AGENT" image
+      - name: Run the cases
+        env:
+          CASES: ${{ matrix.cases }}
+        run: |
+          read -ra cases <<< "$CASES"
+          attachments/nginx/ngx_module/tests/module/run.sh "$AGENT" image "${cases[@]}"
+
+  # A build with AddressSanitizer, and some short cases. The run with all cases is made elsewhere.
+  module-asan:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker logout
+      - name: The pause after errors
+        working-directory: attachments/nginx/ngx_module/tests/module
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -Wno-format -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            failing_state_test.c -o "$RUNNER_TEMP/failing_state_test"
+          "$RUNNER_TEMP/failing_state_test"
+      - run: docker build -f attachments/nginx/ngx_module/tests/module/Dockerfile.asan -t image .
+      - name: Run some cases
+        env:
+          ROUNDS: 1
+        run: |
+          attachments/nginx/ngx_module/tests/module/run.sh ghcr.io/benerages/openappsec-agent:1.1.38-8 image \
+            the_tag_of_a_location large_buffers_arrive_in_pieces a_blocked_body_that_comes_later
