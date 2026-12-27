@@ -3,8 +3,10 @@
 #
 # The nginx module with the C++ agent, and peer.c in place of oas-agent.
 #   run.sh <agent image> <nginx image> [case...]
-# Without names, all cases run. answers_do_not_change:MODE is one mode of the peer. Each case has a new nginx and a new peer. With the image of Dockerfile.asan, the
-# reports of AddressSanitizer that name the observer are counted at the end, and their folder is kept.
+# Without names, all cases run. answers_do_not_change:MODE is one mode of the peer. Each case has a new nginx and a new peer.
+# ROUNDS in the environment is the number of requests of each kind in the cases about bodies that come later, 3 without it.
+# With the image of Dockerfile.asan, each report of AddressSanitizer is a failure, and their folder is kept.
+# nginx does not free everything at its end, so a report about that only counts if it names the observer.
 set -euo pipefail
 [ $# -ge 2 ] || { echo "usage: run.sh <agent image> <nginx image> [case...]"; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
@@ -27,6 +29,9 @@ trap clean EXIT
 trap 'exit 1' INT TERM
 
 cc -std=c11 -Wall -Wextra -Werror -O2 -static "$here/peer.c" "$here/../../ngx_cp_observer_ring.c" -o "$dir/peer"
+# This one works in nginx with any libc, so it is linked with none
+cc -std=c11 -Wall -Wextra -Werror -O2 -ffreestanding -fno-stack-protector -fPIC -shared -nostdlib \
+  -I "$here/../../../../../core/include/attachments" "$here/replies.c" -o "$dir/replies.so"
 docker network create --label "$label" "$label" >/dev/null
 
 cat > "$dir/driver.py" <<'EOF2'
@@ -81,11 +86,23 @@ def handler_configuration(**manager):
         "message": {"Connection timeout": value(10000000)},
         "HTTP manager": {"Container mode": value(True), **{k.replace("_", " "): value(v) for k, v in manager.items()}}})
 
+TIME_LIMIT = 3
+
 # In the first one the module waits for each verdict. None is the default of the agent.
 CONFIGURATIONS = {
     "waiting": handler_configuration(
         NGINX_inspection_mode=1, NGINX_request_processing_timeout_msec=60000),
     "default": None,
+    # A request can take so long in the module, and what cannot be examined does not pass
+    "closed": handler_configuration(
+        NGINX_inspection_mode=1, NGINX_request_processing_timeout_msec=TIME_LIMIT * 1000, Fail_Open_Mode_state=False),
+    # The module waits longer for a verdict that comes later than for all other ones, and than a response can take
+    "patient": handler_configuration(
+        NGINX_inspection_mode=0, Fail_Open_timeout_msec=2000, Fail_Open_wait_timeout_msec=2000,
+        NGINX_request_processing_timeout_msec=60000, NGINX_response_processing_timeout_msec=2000,
+        NGINX_request_header_thread_timeout_msec=10000, NGINX_request_body_thread_timeout_msec=10000,
+        NGINX_response_header_thread_timeout_msec=10000, NGINX_response_body_thread_timeout_msec=2500,
+        NGINX_wait_thread_timeout_msec=10000, Hold_verdict_polling_interval_seconds=3),
     "limited": handler_configuration(
         NGINX_inspection_mode=1, NGINX_request_processing_timeout_msec=60000, Max_Sessions_Per_Minute=30),
 }
@@ -136,8 +153,11 @@ def report_options():
     os.mkdir(folder)
     os.chmod(folder, 0o777)
     # Without suppress_equal_pcs=0 a process writes only the first report for each place in the code, and all calls of
-    # memcpy are the same place
-    return ["-v", f"{folder}:/asan", "-e", "ASAN_OPTIONS=halt_on_error=0:suppress_equal_pcs=0:log_path=/asan/report"]
+    # memcpy are the same place. nginx and its modules each have some of the same variables, and the library of replies.c
+    # comes before the one of AddressSanitizer.
+    return ["-v", f"{folder}:/asan", "-e",
+            "ASAN_OPTIONS=halt_on_error=0:suppress_equal_pcs=0:detect_odr_violation=0:verify_asan_link_order=0:"
+            "log_path=/asan/report"]
 
 # AddressSanitizer needs more memory
 NGINX_MEMORY = "4g" if IS_ASAN else "1g"
@@ -339,14 +359,16 @@ http {{
 """
 
 class Nginx(Container):
-    def __init__(self, folder, conf, configuration="waiting", image=None):
+    def __init__(self, folder, conf, configuration="waiting", image=None, replies=False):
         path = os.path.join(folder, "nginx.conf")
         with open(path, "w") as file:
             file.write(conf)
         os.chmod(path, 0o644)
         super().__init__(
             "nginx", image or NGINX_IMAGE, "-p", "127.0.0.1::80", "-v", f"{agent(configuration).volume}:/dev/shm",
-            "-v", f"{path}:/etc/nginx/nginx.conf:ro", "-v", f"{folder}:/observer", *report_options(), memory=NGINX_MEMORY)
+            "-v", f"{path}:/etc/nginx/nginx.conf:ro", "-v", f"{folder}:/observer", *report_options(),
+            *(["-v", f"{DIR}/replies.so:/replies.so:ro", "-e", "LD_PRELOAD=/replies.so"] if replies else []),
+            memory=NGINX_MEMORY)
         address = until(30, "nginx starts", lambda: docker("port", self.name, "80", fails=True).stdout)
         self.port = int(address.split("\n")[0].rsplit(":", 1)[1])
         until(30, "nginx answers", lambda: self.try_status("/"))
@@ -407,14 +429,14 @@ class Setup:
     """A new peer and a new nginx"""
     count = 0
 
-    def __init__(self, conf=None, mode="read", agent="waiting", image=None, wait=True):
+    def __init__(self, conf=None, mode="read", agent="waiting", image=None, wait=True, replies=False):
         Setup.count += 1
         self.marks = 0
         self.folder = os.path.join(DIR, f"case{Setup.count}")
         os.mkdir(self.folder)
         os.chmod(self.folder, 0o755)
         self.peer = Peer(self.folder, mode)
-        self.nginx = Nginx(self.folder, conf or configuration(), agent, image)
+        self.nginx = Nginx(self.folder, conf or configuration(), agent, image, replies)
         current.append(self)
         if wait:
             self.nginx.wait_for_agent()
@@ -1174,6 +1196,385 @@ def a_location_without_a_tag():
         check(kinds(session) == WITHOUT_BODY, "the kinds are", kinds(session))
         check(session[0].fields["tag"] == "", "the tag is", session[0].fields["tag"])
 
+ROUNDS = int(os.environ.get("ROUNDS", "3"))
+BLOCKED_FORM = b"id=1'%20OR%201=1--&other=" + b"a" * 3000
+
+def exchange(nginx, head, parts, pause=0.2, expect=False, ends=False, seconds=30):
+    """One request over HTTP/1.1 whose body comes in parts after the headers. Returns everything that nginx sends.
+    With ends, the client says after the body that it sends nothing more"""
+    data = b""
+    with socket.create_connection(("127.0.0.1", nginx.port), seconds) as s:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.sendall(head)
+        if expect:
+            while not data.endswith(b"\r\n\r\n"):
+                part = s.recv(65536)
+                check(part, "there is no answer to the headers")
+                data += part
+            check(data == b"HTTP/1.1 100 Continue\r\n\r\n", "the first answer is", data)
+            data = b""
+        time.sleep(pause)
+        try:
+            for i, part in enumerate(parts):
+                # The end of the connection goes into the same packet as the last part
+                s.sendall(part, socket.MSG_MORE if ends and i + 1 == len(parts) else 0)
+                if i + 1 < len(parts):
+                    time.sleep(0.002)
+            if ends:
+                s.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass  # nginx can answer before it has the whole body
+        while True:
+            part = s.recv(65536)
+            if not part:
+                return data
+            data += part
+
+def split_answer(data):
+    head, _, content = data.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    check(lines[0], "there is no answer")
+    return int(lines[0].split()[1]), [tuple(line.split(": ", 1)) for line in lines[1:]], content
+
+def post_head(path, host, *more, length=len(BLOCKED_FORM)):
+    fields = [f"Host: {host}", "Content-Type: application/x-www-form-urlencoded", *more]
+    if length is not None:
+        fields.append(f"Content-Length: {length}")
+    return "\r\n".join([f"POST {path} HTTP/1.1", *fields, "", ""]).encode()
+
+def in_parts(body, size):
+    return [body[i:i + size] for i in range(0, len(body), size)]
+
+def late_http2(nginx, path, parts, host="a.example.com", pause=0.2, seconds=30):
+    """A request whose body comes later, and then a GET on the same connection. Returns the headers and the content"""
+    def field(name, content):
+        return b"\0" + bytes([len(name)]) + name.encode() + bytes([len(content)]) + content.encode()
+    head = b"".join(field(*pair) for pair in (
+        (":method", "POST"), (":scheme", "http"), (":path", path), (":authority", host),
+        ("content-type", "application/x-www-form-urlencoded")))
+    get = b"".join(field(*pair) for pair in (
+        (":method", "GET"), (":scheme", "http"), (":path", path + "next"), (":authority", host)))
+    received, headers, content, ended = b"", {1: b"", 3: b""}, {1: b"", 3: b""}, set()
+    with socket.create_connection(("127.0.0.1", nginx.port), seconds) as s:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0) + frame(1, 4, 1, head))
+        time.sleep(pause)
+        for i, part in enumerate(parts):
+            s.sendall(frame(0, i + 1 == len(parts), 1, part))
+            time.sleep(0.002 if len(parts) > 1 else 0)
+        while 3 not in ended:
+            part = s.recv(65536)
+            check(part, "the connection was closed")
+            received += part
+            while len(received) >= 9 and len(received) >= 9 + int.from_bytes(received[:3], "big"):
+                size, kind, flag = int.from_bytes(received[:3], "big"), received[3], received[4]
+                stream, payload = int.from_bytes(received[5:9], "big"), received[9:9 + size]
+                received = received[9 + size:]
+                check(kind != 7, "the connection was refused")
+                # After its answer, nginx can tell that it does not need the rest of the body
+                check(kind != 3 or stream in ended, "the stream was refused", payload)
+                if kind == 1:
+                    headers[stream] += payload
+                if kind == 0:
+                    content[stream] += payload
+                    if payload and not flag & 1:
+                        s.sendall(b"".join(frame(8, 0, number, size.to_bytes(4, "big")) for number in (0, stream)))
+                if kind in (0, 1) and flag & 1:
+                    ended.add(stream)
+                    if stream == 1:
+                        s.sendall(frame(1, 5, 3, get))
+    check(re.fullmatch(rb"ok GET .*next\n", content[3]), "the next answer is", content[3])
+    return headers[1], content[1]
+
+def late_body_configuration(more="", server=""):
+    return configuration(server=f"http2 on; {server}", more=f"""
+    location /direct/ {{ {OBSERVED} proxy_request_buffering off; proxy_http_version 1.1; proxy_pass http://127.0.0.1:81/reader/; }}
+    location /mirrored/ {{ {OBSERVED} mirror /mirror; {BEHIND} }}
+    location = /mirror {{ internal; {BEHIND} }}
+    location /asking/ {{ {OBSERVED} auth_request /asked; {BEHIND} }}
+    location = /asked {{ internal; {OBSERVED} {BEHIND} }}
+    {more}
+    """)
+
+LATE_PLACES = "/", "/direct/", "/mirrored/", "/asking/"
+
+def a_blocked_body_that_comes_later():
+    setup = Setup(late_body_configuration(more="error_page 403 406 /other;"))
+    nginx = setup.nginx
+    for host, status in ("a.example.com", 406), ("code.example.com", 403):
+        until(60, "the rule is there", lambda: nginx.try_status(ATTACK, host) == status)
+    workers = nginx.workers()
+    chunk = lambda part: b"%x\r\n%s\r\n" % (len(part), part)
+    kinds_of_body = {
+        "later": lambda path, host: exchange(nginx, post_head(path, host), [BLOCKED_FORM]),
+        "last": lambda path, host: exchange(nginx, post_head(path, host), [BLOCKED_FORM], ends=True),
+        "in pieces": lambda path, host: exchange(nginx, post_head(path, host), in_parts(BLOCKED_FORM, 100), 0.02),
+        "after 100": lambda path, host: exchange(
+            nginx, post_head(path, host, "Expect: 100-continue"), [BLOCKED_FORM], 0.02, expect=True),
+        "chunked": lambda path, host: exchange(
+            nginx, post_head(path, host, "Transfer-Encoding: chunked", length=None),
+            [chunk(part) for part in in_parts(BLOCKED_FORM, 500)] + [b"0\r\n\r\n"], 0.02, ends=True),
+    }
+    for place in LATE_PLACES:
+        for host, status in ("a.example.com", 406), ("code.example.com", 403):
+            path = f"{place}late/{host[0]}/"
+            expected = comparable(split_answer(exchange(nginx, post_head(path, host) + BLOCKED_FORM, [], 0)))
+            check(expected[0] == status, path, "the status is", expected[0])
+            check(("Connection", "close") in expected[1], path, "the headers are", expected[1])
+            for name, send in kinds_of_body.items():
+                for _ in range(ROUNDS):
+                    found = comparable(split_answer(send(path, host)))
+                    if name in ("last", "chunked") and expected[2].startswith(found[2]):
+                        # nginx can stop to send when the client sends nothing more
+                        found = *found[:2], expected[2]
+                    check(found == expected, path, name, "the answer is", *found[:2], len(found[2]), "bytes and not",
+                          *expected[:2], len(expected[2]), "bytes")
+            for size in len(BLOCKED_FORM), 100:
+                for _ in range(ROUNDS):
+                    headers, content = late_http2(nginx, path, in_parts(BLOCKED_FORM, size), host)
+                    check(str(status).encode() in headers, path, "the headers are", headers)
+                    content = re.sub(rb"(Incident Id: )[^<\s]*", rb"\1id", content)
+                    check(content == expected[2], path, "over HTTP/2 the content is", content)
+            for session in setup.peer.finished(path, 1 + 5 * ROUNDS + 4 * ROUNDS):
+                if session[0].fields["method"] == "GET":
+                    continue
+                check_blocked_body(session)
+                check(session[-1].fields["verdict"] == "2" and session[-1].fields["status"] == str(status),
+                      path, "done is", session[-1].fields)
+    # The client goes away
+    for i in range(ROUNDS):
+        for body in BLOCKED_FORM, BLOCKED_FORM[:-10], b"a=1":
+            for place in LATE_PLACES:
+                with socket.create_connection(("127.0.0.1", nginx.port), 30) as s:
+                    s.sendall(post_head(f"{place}gone/", "a.example.com"))
+                    time.sleep(0.02)
+                    s.sendall(body)
+    check(nginx.try_status("/after") == 200, "there is no answer")
+    check(workers and nginx.workers() == workers, "the workers have changed")
+
+REPLY_ID = "00000000-0000-4000-8000-000000000001"
+
+def a_redirect_for_a_body_that_comes_later():
+    more = """
+    location /replies/moved-direct/ { waf_observer on; proxy_request_buffering off; proxy_http_version 1.1;
+      proxy_pass http://127.0.0.1:81/reader/; }
+    location /replies/moved-asking/ { waf_observer on; auth_request /asked; proxy_pass http://127.0.0.1:81/; }
+    """
+    setup = Setup(late_body_configuration(more), replies=True)
+    nginx, host = setup.nginx, "a.example.com"
+    workers = nginx.workers()
+    body = b"a=1&other=" + b"a" * 600
+    def send(method, path, parts, pause, length, after):
+        """Parts of a request, and what comes after its answer. Returns the headers and the rest of the connection"""
+        with socket.create_connection(("127.0.0.1", nginx.port), 30) as s:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            parts = [post_head(path, host, length=length).replace(b"POST", method.encode(), 1), *parts]
+            for part in [b"".join(parts)] if pause == 0 else parts:
+                s.sendall(part)
+                time.sleep(pause)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                part = s.recv(65536)
+                check(part, path, "there is no answer")
+                data += part
+            size = int(re.search(rb"(?i)content-length: (\d+)", data)[1])
+            while method != "HEAD" and len(data.partition(b"\r\n\r\n")[2]) < size:
+                data += s.recv(65536)
+            status, headers, _ = split_answer(data)
+            check(status == 307, path, "the status is", status)
+            check(("Location", "https://www.example.com/moved") in headers, path, "the headers are", headers)
+            check(event_id(headers) == REPLY_ID, path, "the headers are", headers)
+            try:
+                s.sendall(after)
+                return headers, b"".join(iter(lambda: s.recv(65536), b""))
+            except (BrokenPipeError, ConnectionResetError):
+                return headers, b""
+    for place in "/replies/moved/", "/replies/moved-direct/", "/replies/moved-asking/":
+        for method in "POST", "HEAD":
+            for pause in [0] + [0.05] * ROUNDS:
+                path = f"{place}{pause}/{method}/"
+                after = f"GET {path}next HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode()
+                headers, data = send(method, path, [body], pause, len(body), after)
+                check(("Connection", "keep-alive") in headers, path, "the headers are", headers)
+                # After an answer with a body the connection ends
+                if method == "HEAD" and pause == 0:
+                    check(data.endswith(b"next\n"), path, "the next answer is", data)
+                else:
+                    check(data == b"" or method == "HEAD" and data.endswith(b"next\n"),
+                          path, "there is another answer", data)
+                # The next answer is the one to the next request
+                rest = after.replace(b"next", b"rest/next") + b"a" * 70000
+                _, data = send(method, path, [body], pause, len(body + rest), rest)
+                check(data == b"", path, "there is another answer", data)
+    check(not setup.peer.sessions("/rest/next"), "there is a session with another path")
+    check(workers and nginx.workers() == workers, "the workers have changed")
+
+def an_answer_of_its_own():
+    setup = Setup(late_body_configuration(), replies=True)
+    nginx = setup.nginx
+    workers = nginx.workers()
+    for name in "custom-headers", "custom-body", "custom-end":
+        for pause in [0] + [0.05] * ROUNDS:
+            for parts in [BLOCKED_FORM.replace(b"1=1", b"one")], [b"a=1&", b"b=2&", b"c=3"]:
+                length = sum(map(len, parts))
+                path = f"/replies/{name}/{pause}/{length}"
+                head = post_head(path, "a.example.com", "Connection: close", length=length)
+                data = exchange(nginx, head, parts, pause)
+                status, headers, content = split_answer(data)
+                check(status == 418 and ("X-Own", "yes") in headers and content == b"own answer\n", path, "the answer is", data)
+    check(workers and nginx.workers() == workers, "the workers have changed")
+
+def a_verdict_that_comes_later():
+    setup = Setup(agent="patient", replies=True)
+    nginx, host = setup.nginx, "response.example.com"  # the agent only examines the responses of this one
+    until(60, "the rule is there", lambda: nginx.try_status(ATTACK, host) == 406)
+    workers = nginx.workers()
+    for name in "later-request", "later", "later-end":
+        path = f"/replies/{name}/"
+        status, headers, content = nginx.request("POST", path, b"a=1", host, FORM)
+        content = without_chunks(headers, content)
+        check(status == 200 and content == f"ok POST {path}\n".encode(), path, "the answer is", status, content)
+        session, = setup.peer.finished(path, 1)
+        without_flags(session, LOST, BLOCKED_RESPONSE, INTERNAL)
+    for name in "later-blocked", "later-end-blocked":
+        path = f"/replies/{name}/"
+        try:
+            status, headers, content = nginx.request("GET", path, host=host)
+            content = without_chunks(headers, content)
+        except Failure:
+            content = b""  # nginx ends the connection of a response that is blocked this late
+        check(b"ok GET" not in content, path, "the answer is", content)
+        session, = setup.peer.finished(path, 1)
+        check(flags(session) & BLOCKED_RESPONSE and session[-1].fields["verdict"] == "2",
+              path, "done is", session[-1].fields)
+    check(workers and nginx.workers() == workers, "the workers have changed")
+
+def check_blocked_response(nginx, path, host):
+    """nginx can end the connection without an answer. The content is so long that nginx sends it at once"""
+    path += "a" * 3000
+    data = exchange(nginx, f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode(), [], 0)
+    check(b"ok GET" not in data, path[:40], "the answer is", data[:300])
+
+def a_verdict_after_a_question_that_was_not_sent():
+    setup = Setup(agent="patient", replies=True)
+    nginx, host = setup.nginx, "response.example.com"
+    until(60, "the rule is there", lambda: nginx.try_status(ATTACK, host) == 406)
+    workers = nginx.workers()
+    for path, status in ("/replies/later-request-blocked/", 406), ("/replies/later-refused-request-blocked/", 406), \
+            ("/replies/later-refused-request/", 200):
+        found, headers, content = nginx.request("POST", path, b"a=1", host, FORM)
+        content = without_chunks(headers, content)
+        check(found == status and (b"ok POST" in content) == (status == 200), path, "the answer is", found, content)
+    check_blocked_response(nginx, "/replies/later-refused-blocked/", host)
+    check(workers and nginx.workers() == workers, "the workers have changed")
+
+def a_blocking_verdict_counts_without_the_end():
+    # The content of a file is one buffer, which is also the last one
+    file = "location /replies/blocked-response { waf_observer on; root /observer; try_files /page =404; }"
+    setup = Setup(configuration(more=file), agent="patient", replies=True)
+    with open(os.path.join(setup.folder, "page"), "w") as page:
+        page.write("ok GET\n" * 500)
+    nginx, host = setup.nginx, "response.example.com"
+    until(60, "the rule is there", lambda: nginx.try_status(ATTACK, host) == 406)
+    workers = nginx.workers()
+    for name in "blocked", "blocked-refused", "blocked-slow":
+        path = f"/replies/{name}/"
+        status, headers, content = nginx.request("POST", path, b"a=1", host, FORM)
+        check(status == 406 and event_id(headers) == REPLY_ID, path, "the answer is", status, content)
+    for name in "blocked-response", "blocked-response-refused", "blocked-response-slow":
+        check_blocked_response(nginx, f"/replies/{name}/", host)
+    check(workers and nginx.workers() == workers, "the workers have changed")
+
+def without_an_answer_to_the_end_the_fail_mode_counts():
+    for name, expected in ("patient", 200), ("closed", 403):
+        setup = Setup(agent=name, replies=True)
+        path = "/replies/end-lost/"
+        for pause in 0, 0.2:
+            status, _, _ = split_answer(exchange(
+                setup.nginx, post_head(path, "a.example.com", "Connection: close", length=3), [b"a=1"], pause, seconds=10))
+            check(status == expected, name, "the status is", status)
+        setup.remove()
+
+def a_change_goes_into_its_buffer():
+    # The server behind keeps the bodies in files
+    size, count = 129, 400
+    setup = Setup(configuration(http=SOCKET + f""" large_client_header_buffers 4 64k; server {{
+      listen 127.0.0.1:82;
+      cp-nano-nginx-attachment off;
+      client_body_in_file_only on;
+      client_body_temp_path /tmp/bodies;
+      location / {{ {BEHIND} }}
+    }}""", more=f"location /replies/ {{ {OBSERVED} client_body_buffer_size 2m; proxy_pass http://127.0.0.1:82; }}"),
+        replies=True)
+    body = numbered(count * size)
+    for number in 0, 1, 255, 256, 300, 390:
+        path = f"/replies/change-{number}/"
+        docker("exec", setup.nginx.name, "sh", "-c", "rm -f /tmp/bodies/*")
+        status = in_chunks(setup.nginx, path, in_parts(body, size), TEXT)
+        check(status == 200, path, "the status is", status)
+        session, = setup.peer.finished(path, 1)
+        check_content(session, body)
+        found = docker("exec", setup.nginx.name, "sh", "-c", "cat /tmp/bodies/*").stdout
+        # nginx can give one chunk two buffers. The server behind gets as many bytes as nginx has read
+        lengths = pieces(session)
+        check(all(length <= size for length in lengths), path, "the lengths are", lengths)
+        place = sum(lengths[:number])
+        expected = (body[:place] + b"[here]" + body[place:])[:len(body)].decode()
+        check(found == expected, path, "the change is at", found.find("[here]"), "and not at", place)
+
+def an_answer_after_the_time_limit():
+    setup = Setup(agent="closed")
+    nginx, container = setup.nginx, agent("closed").container.name
+    # The agent only gives a final verdict about the first part of one of the bodies
+    for place, first, rest, expected in ("blocked", BLOCKED_FORM, b"", 406), ("open", b"a=1", b"&b=2", 403):
+        path = f"/slow/{place}"
+        with socket.create_connection(("127.0.0.1", nginx.port), 30) as s:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            s.sendall(post_head(path, "a.example.com", "Connection: close", length=len(first + rest)))
+            until(20, "the headers are examined", lambda: setup.peer.sessions(path) and
+                  setup.peer.sessions(path)[0][-1].kind == ANSWER)
+            docker("pause", container)
+            try:
+                s.sendall(first)
+                until(20, "the body arrives", lambda: setup.peer.sessions(path)[0][-1].kind == BODY)
+                time.sleep(TIME_LIMIT + 1)
+            finally:
+                docker("unpause", container)
+            if rest:
+                until(20, "the answer comes", lambda: setup.peer.sessions(path)[0][-1].kind in (ANSWER, DONE))
+                s.sendall(rest)
+            status = split_answer(b"".join(iter(lambda: s.recv(65536), b"")))[0]
+        check(status == expected, path, "the status is", status)
+        session, = setup.peer.finished(path, 1)
+        waited = max(int(message.fields["wait_us"]) for message in session if message.kind == ANSWER)
+        check(waited > TIME_LIMIT * 1000000, path, "the module waited", waited, "us")
+
+def a_long_header_value():
+    # Everything under this size is examined, and the fail mode answers the rest at once
+    fits = 65000
+    for name, rest in ("default", 200), ("waiting", 200), ("closed", 403):
+        setup = Setup(configuration(http=SOCKET + " large_client_header_buffers 8 200k;"), agent=name)
+        nginx = setup.nginx
+        for i, (size, whole) in enumerate(((fits, True), (65535, False), (65536, False), (70000, False), (150000, False))):
+            for place in "value", "name", "address":
+                path = f"/long/{place}/{i}/"
+                headers = {"value": [("X-Long", "b" * size)], "name": [("b" * size, "one")], "address": []}[place]
+                target = path + "?a=" + "b" * (size // 2 if whole else size) if place == "address" else path
+                begin = time.monotonic()
+                status, _, _ = nginx.request("GET", target, headers=headers, seconds=20)
+                check(time.monotonic() - begin < 10, path, "the answer took", time.monotonic() - begin, "s")
+                check(status == (200 if whole else rest), name, path, "the status is", status)
+                if whole or place != "address":
+                    session, = setup.peer.finished(path, 1)
+                    if name == "default" and whole:
+                        continue  # the agent can take longer than the module waits
+                    check(bool(flags(session) & LOST) != whole, name, path, "done is", session[-1].fields)
+                    check((END in kinds(session)) == whole, name, path, "the kinds are", kinds(session))
+                else:
+                    check(not setup.peer.sessions(path), name, path, "there are messages")
+            check(nginx.try_status(ATTACK) == 406, "the examination does not go on")
+        setup.remove()
+
 CASES = [
     without_directives_nothing_is_opened, a_get_is_start_headers_end_answer_done, a_post_has_its_body,
     a_blocked_request_has_verdict_2_and_the_id_of_the_block_page, only_the_blocked_request_has_an_id,
@@ -1185,6 +1586,10 @@ CASES = [
     large_buffers_arrive_in_pieces, the_last_piece_is_examined, an_answer_between_two_pieces_ends_the_examination,
     large_response_buffers_arrive_in_pieces, many_small_buffers_arrive_once,
     a_run_of_buffers_leaves_half_of_the_queue, many_headers_arrive_in_packets, a_location_without_a_tag,
+    a_blocked_body_that_comes_later, a_redirect_for_a_body_that_comes_later, an_answer_of_its_own,
+    a_verdict_that_comes_later, a_change_goes_into_its_buffer, an_answer_after_the_time_limit, a_long_header_value,
+    a_verdict_after_a_question_that_was_not_sent, a_blocking_verdict_counts_without_the_end,
+    without_an_answer_to_the_end_the_fail_mode_counts,
 ]
 runs = []
 for case in CASES:
@@ -1229,17 +1634,16 @@ for name, function, arguments in runs:
 
 if IS_ASAN:
     reports = 0
-    named = 0
     # The reports belong to the users of the containers
     docker("run", "--rm", "--label", LABEL, "--memory", "256m", "-v", f"{ASAN_DIR}:/asan", "--entrypoint", "chown", NGINX_IMAGE,
            "-R", f"{os.getuid()}:{os.getgid()}", "/asan")
     for path in (os.path.join(folder, name) for folder, _, names in os.walk(ASAN_DIR) for name in names):
         with open(path, errors="replace") as file:
             for report in re.split(r"^=+$", file.read(), flags=re.M):
-                reports += "AddressSanitizer" in report
-                named += "AddressSanitizer" in report and "observer" in report
-    print(f"AddressSanitizer: {reports} reports, {named} of them name the observer; the folder is {ASAN_DIR}")
-    if named:
+                reports += "ERROR: AddressSanitizer" in report or \
+                    "ERROR: LeakSanitizer" in report and "observer" in report
+    print(f"AddressSanitizer: {reports} reports; the folder is {ASAN_DIR}")
+    if reports:
         failures.append("AddressSanitizer")
 
 print("failed: " + ", ".join(failures) if failures else "all cases are right")

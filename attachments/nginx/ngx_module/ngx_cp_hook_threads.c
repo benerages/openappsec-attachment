@@ -109,6 +109,25 @@ init_thread_ctx(
     ctx->chain_offset = 0;
     ctx->modifications = NULL;
     ctx->filter_mode = SYNC_FILTER;
+    ctx->is_end_open = 0;
+}
+
+///
+/// @brief Gives the changes of the last answers the full number of their buffer.
+/// @details A message has only the lower 8 bits of the number. An answer is about one of the last 256 buffers.
+/// @param[in, out] ctx The context of a body, whose chain_part_number is the last buffer that was sent, or the next one.
+///
+static void
+set_part_numbers(struct ngx_http_cp_event_thread_ctx_t *ctx)
+{
+    ngx_http_cp_modification_list *node;
+    uint8_t distance;
+
+    for (node = ctx->modifications; node != NULL; node = node->next) {
+        if (node->part_number != NGX_CONF_UNSET || node->modification.is_header) continue;
+        distance = (uint8_t)(ctx->chain_part_number - node->modification.orig_buff_index);
+        node->part_number = ctx->chain_part_number - distance;
+    }
 }
 
 void *
@@ -300,10 +319,20 @@ ngx_http_cp_req_body_filter_thread(void *_ctx)
         session_data_p->processed_req_body_size,
         ctx->filter_mode
     );
+    set_part_numbers(ctx);
 
     if (is_last_part) session_data_p->was_request_fully_inspected = 1;
 
     return NULL;
+}
+
+///
+/// @brief Checks if the nano service has already given a verdict that ends the request.
+///
+static ngx_int_t
+is_blocking_verdict(ServiceVerdict verdict)
+{
+    return verdict == TRAFFIC_VERDICT_DROP || verdict == TRAFFIC_VERDICT_CUSTOM_RESPONSE;
 }
 
 void *
@@ -320,6 +349,7 @@ ngx_http_cp_req_end_transaction_thread(void *_ctx)
             "Failed to send request end data to the nano service. Session ID: %d",
             session_data_p->session_id
         );
+        if (is_blocking_verdict(session_data_p->verdict)) return NULL;
         handle_inspection_failure(inspection_failure_weight, fail_mode_verdict, session_data_p);
         if (fail_mode_verdict == NGX_OK) {
             THREAD_CTX_RETURN_NEXT_FILTER();
@@ -344,6 +374,7 @@ ngx_http_cp_req_end_transaction_thread(void *_ctx)
             session_data_p->processed_req_body_size,
             ctx->filter_mode
         );
+        set_part_numbers(ctx);
     }
 
     return NULL;
@@ -546,86 +577,82 @@ ngx_http_cp_res_body_filter_thread(void *_ctx)
         session_data_p->session_id
     );
 
+    set_part_numbers(ctx);
+
+    if (!is_last_response_part) return NULL;
 
     if (session_data_p->verdict == TRAFFIC_VERDICT_DELAYED) {
-        if (!ngx_http_cp_hold_verdict(ctx)) {
-            session_data_p->verdict = fail_mode_hold_verdict == NGX_OK ? TRAFFIC_VERDICT_ACCEPT : TRAFFIC_VERDICT_DROP;
-            updateMetricField(HOLD_THREAD_TIMEOUT, 1);
-            handle_inspection_failure(inspection_failure_weight, fail_mode_verdict, session_data_p);
-            if (fail_mode_verdict == NGX_OK) {
-                THREAD_CTX_RETURN_NEXT_FILTER();
-            }
-            THREAD_CTX_RETURN(NGX_HTTP_FORBIDDEN);
-        }
+        // The caller waits for the verdict, and then sends the end.
+        ctx->is_end_open = 1;
+        return NULL;
     }
 
-    num_messages_sent = 0;
-    if (is_last_response_part) {
-        // Signals the nano service that the transaction reached the end.
+    return ngx_http_cp_res_end_transaction_thread(ctx);
+}
+
+void *
+ngx_http_cp_res_end_transaction_thread(void *_ctx)
+{
+    struct ngx_http_cp_event_thread_ctx_t *ctx = (struct ngx_http_cp_event_thread_ctx_t *)_ctx;
+    ngx_http_cp_session_data *session_data_p = ctx->session_data_p;
+    ngx_uint_t num_messages_sent = 0;
+
+    ctx->is_end_open = 0;
+
+    // Signals the nano service that the transaction reached the end.
+    write_dbg(
+        DBG_LEVEL_DEBUG,
+        "This is the last response part, sending RESPONSE_END signal for session ID: %d",
+        session_data_p->session_id
+    );
+
+    if (ngx_http_cp_end_transaction_sender(RESPONSE_END, session_data_p->session_id, &num_messages_sent, ctx->filter_mode) != NGX_OK) {
         write_dbg(
-            DBG_LEVEL_DEBUG,
-            "This is the last response part, sending RESPONSE_END signal for session ID: %d",
+            DBG_LEVEL_WARNING,
+            "Failed to send response end data to the nano service. Session ID: %d",
             session_data_p->session_id
         );
-
-        if (ngx_http_cp_end_transaction_sender(RESPONSE_END, session_data_p->session_id, &num_messages_sent, ctx->filter_mode) != NGX_OK) {
-            write_dbg(
-                DBG_LEVEL_WARNING,
-                "Failed to send response end data to the nano service. Session ID: %d",
-                session_data_p->session_id
-            );
-            handle_inspection_failure(inspection_failure_weight, fail_mode_verdict, session_data_p);
-            if (fail_mode_verdict == NGX_OK) {
-                THREAD_CTX_RETURN_NEXT_FILTER();
-            }
-            THREAD_CTX_RETURN(NGX_HTTP_FORBIDDEN);
+        if (is_blocking_verdict(session_data_p->verdict)) return NULL;
+        handle_inspection_failure(inspection_failure_weight, fail_mode_verdict, session_data_p);
+        if (fail_mode_verdict == NGX_OK) {
+            THREAD_CTX_RETURN_NEXT_FILTER();
         }
+        THREAD_CTX_RETURN(NGX_HTTP_FORBIDDEN);
+    }
 
-        if (
-            session_data_p->verdict == TRAFFIC_VERDICT_ACCEPT ||
-            session_data_p->verdict == TRAFFIC_VERDICT_DROP
-        ) {
-            write_dbg(
-                DBG_LEVEL_DEBUG,
-                "Will not wait for verdict after RESPONSE_END as we already have verdict %d for session ID %d",
-                session_data_p->session_id,
-                session_data_p->verdict
-            );
-
-            return NULL;
-        }
-
-        session_data_p->remaining_messages_to_reply += num_messages_sent;
-        ctx->res = ngx_http_cp_reply_receiver(
-            &session_data_p->remaining_messages_to_reply,
-            &session_data_p->verdict,
-            &session_data_p->response_data.inspect_all_response_headers,
+    if (
+        session_data_p->verdict == TRAFFIC_VERDICT_ACCEPT ||
+        session_data_p->verdict == TRAFFIC_VERDICT_DROP
+    ) {
+        write_dbg(
+            DBG_LEVEL_DEBUG,
+            "Will not wait for verdict after RESPONSE_END as we already have verdict %d for session ID %d",
             session_data_p->session_id,
-            request,
-            &ctx->modifications,
-            RESPONSE_END,
-            session_data_p->processed_res_body_size,
-            ctx->filter_mode
-        );
-        write_dbg(
-            DBG_LEVEL_DEBUG,
-            "Received verdict %d after RESPONSE_END for session ID %d, will proceed normally",
-            session_data_p->verdict,
-            session_data_p->session_id
+            session_data_p->verdict
         );
 
-        if (session_data_p->verdict == TRAFFIC_VERDICT_DELAYED) {
-            if (!ngx_http_cp_hold_verdict(ctx)) {
-                session_data_p->verdict = fail_mode_hold_verdict == NGX_OK ? TRAFFIC_VERDICT_ACCEPT : TRAFFIC_VERDICT_DROP;
-                updateMetricField(HOLD_THREAD_TIMEOUT, 1);
-                handle_inspection_failure(inspection_failure_weight, fail_mode_verdict, session_data_p);
-                if (fail_mode_verdict == NGX_OK) {
-                    THREAD_CTX_RETURN_NEXT_FILTER();
-                }
-                THREAD_CTX_RETURN(NGX_HTTP_FORBIDDEN);
-            }
-        }
+        return NULL;
     }
+
+    session_data_p->remaining_messages_to_reply += num_messages_sent;
+    ctx->res = ngx_http_cp_reply_receiver(
+        &session_data_p->remaining_messages_to_reply,
+        &session_data_p->verdict,
+        &session_data_p->response_data.inspect_all_response_headers,
+        session_data_p->session_id,
+        ctx->request,
+        &ctx->modifications,
+        RESPONSE_END,
+        session_data_p->processed_res_body_size,
+        ctx->filter_mode
+    );
+    set_part_numbers(ctx);
+    write_dbg(
+        DBG_LEVEL_DEBUG,
+        "Received verdict %d after RESPONSE_END for session ID %d, will proceed normally",
+        session_data_p->verdict,
+        session_data_p->session_id
+    );
 
     return NULL;
 }
@@ -668,6 +695,7 @@ ngx_http_cp_hold_verdict_thread(void *_ctx)
         0,
         ctx->filter_mode
     );
+    set_part_numbers(ctx);
 
     write_dbg(
         DBG_LEVEL_TRACE,

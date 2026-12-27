@@ -255,6 +255,14 @@ ngx_cp_observer_waited(uint32_t session_id)
 }
 
 void
+ngx_cp_observer_refused(uint32_t session_id)
+{
+    ngx_http_cp_session_data *session = find_session(session_id);
+
+    if (session != NULL && !session->observer.response) session->observer.lost = 1;
+}
+
+void
 ngx_cp_observer_answer(
     uint32_t session_id,
     ServiceVerdict verdict,

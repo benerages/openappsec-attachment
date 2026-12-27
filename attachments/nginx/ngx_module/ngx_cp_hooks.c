@@ -331,6 +331,10 @@ ngx_http_cp_hold_verdict(struct ngx_http_cp_event_thread_ctx_t *ctx)
             sleep(polling_time);
         }
 
+        // Only the result of the last question counts
+        ctx->should_return = 0;
+        ctx->should_return_next_filter = 0;
+
         int res = ngx_cp_run_in_thread_timeout(
             ngx_http_cp_hold_verdict_thread,
             (void *)ctx,
@@ -461,7 +465,7 @@ ngx_http_cp_finalize_request_headers_hook(
 
     if (final_res == NGX_HTTP_FORBIDDEN) {
         handle_inspection_success(session_data_p);
-        return ngx_http_cp_finalize_rejected_request(request, 0);
+        return ngx_http_cp_finalize_rejected_request(request, REJECTED_REQUEST);
     }
 
     if (final_res != NGX_OK) {
@@ -728,6 +732,7 @@ ngx_http_cp_req_body_filter_sync(ngx_http_request_t *request, ngx_chain_t *reque
     ngx_http_cp_session_data *session_data_p = recover_cp_session_data(request);
     ngx_int_t final_res;
     int res;
+    int is_blocked;
     ngx_chain_t *chain_elem = NULL;
     struct timespec hook_time_begin;
 
@@ -848,13 +853,15 @@ ngx_http_cp_req_body_filter_sync(ngx_http_request_t *request, ngx_chain_t *reque
         }
 
         if (session_data_p->was_request_fully_inspected) {
+            is_blocked = ctx.res == NGX_HTTP_FORBIDDEN || session_data_p->verdict == TRAFFIC_VERDICT_CUSTOM_RESPONSE;
             res = ngx_cp_run_in_thread_timeout(
                 ngx_http_cp_req_end_transaction_thread,
                 (void *)&ctx,
                 req_body_thread_timeout_msec,
                 "ngx_http_cp_req_end_transaction_thread"
             );
-            if (!res) {
+            // After a blocking verdict, the end only tells the nano service that there are no further pieces
+            if (!res && !is_blocked) {
                 // failed to execute thread task, or it timed out
                 session_data_p->verdict = fail_mode_verdict == NGX_OK ? TRAFFIC_VERDICT_ACCEPT : TRAFFIC_VERDICT_DROP;
                 write_dbg(
@@ -904,17 +911,18 @@ ngx_http_cp_req_body_filter_sync(ngx_http_request_t *request, ngx_chain_t *reque
         if (ctx.should_return) {
             return ctx.res == NGX_OK ? NGX_DECLINED : ctx.res;
         }
-        if (was_transaction_timedout(session_data_p)) {
-            session_data_p->verdict = fail_mode_verdict == NGX_OK ? TRAFFIC_VERDICT_ACCEPT : TRAFFIC_VERDICT_DROP;
-            return ngx_http_next_request_body_filter(request, request_body_chain);
+        if (session_data_p->verdict == TRAFFIC_VERDICT_CUSTOM_RESPONSE) {
+            return ngx_http_cp_finalize_custom_response_request(request);
         }
 
-        if (ctx.chain && session_data_p->verdict != TRAFFIC_VERDICT_INSPECT) {
-            // The nano service has given its final verdict and expects no further piece.
-            if (session_data_p->verdict == TRAFFIC_VERDICT_CUSTOM_RESPONSE) {
-                return ngx_http_cp_finalize_custom_response_request(request);
+        // The nano service has given its final verdict and expects no further piece. It also counts after the time limit.
+        if (session_data_p->verdict != TRAFFIC_VERDICT_INSPECT) break;
+
+        if (was_transaction_timedout(session_data_p)) {
+            if (session_data_p->verdict == TRAFFIC_VERDICT_DROP) {
+                return NGX_HTTP_FORBIDDEN;
             }
-            break;
+            return ngx_http_next_request_body_filter(request, request_body_chain);
         }
     }
 
@@ -922,7 +930,7 @@ ngx_http_cp_req_body_filter_sync(ngx_http_request_t *request, ngx_chain_t *reque
 
     if (final_res == NGX_HTTP_FORBIDDEN) {
         handle_inspection_success(session_data_p);
-        return ngx_http_cp_finalize_rejected_request(request, 0);
+        return ngx_http_cp_finalize_rejected_request(request, REJECTED_REQUEST_BODY);
     }
 
     if (final_res != NGX_OK) {
@@ -931,7 +939,7 @@ ngx_http_cp_req_body_filter_sync(ngx_http_request_t *request, ngx_chain_t *reque
         if (fail_mode_verdict == NGX_OK) {
             return ngx_http_next_request_body_filter(request, request_body_chain);
         }
-        return NGX_ERROR;
+        return NGX_HTTP_FORBIDDEN;
     }
 
     if (ctx.modifications != NULL) {
@@ -947,7 +955,7 @@ ngx_http_cp_req_body_filter_sync(ngx_http_request_t *request, ngx_chain_t *reque
             if (fail_mode_verdict == NGX_OK) {
                 return ngx_http_next_request_body_filter(request, request_body_chain);
             }
-            return NGX_ERROR;
+            return NGX_HTTP_FORBIDDEN;
         }
 
         write_dbg(DBG_LEVEL_DEBUG, "Handling request body modification");
@@ -957,7 +965,7 @@ ngx_http_cp_req_body_filter_sync(ngx_http_request_t *request, ngx_chain_t *reque
             if (fail_mode_verdict == NGX_OK) {
                 return ngx_http_next_request_body_filter(request, request_body_chain);
             }
-            return NGX_ERROR;
+            return NGX_HTTP_FORBIDDEN;
         }
     }
 
@@ -1013,6 +1021,10 @@ ngx_http_cp_res_header_filter_core(ngx_http_request_t *request, int filter_mode)
     set_current_session_id(0);
 
     session_data_p = recover_cp_session_data(request);
+
+    if (session_data_p != NULL && session_data_p->page_contexts != NULL) {
+        return ngx_http_cp_finalize_rejected_request(request, REJECTED_REQUEST_BODY_PAGE);
+    }
 
     if (remove_res_server_header) remove_server_header(request);
 
@@ -1119,7 +1131,7 @@ ngx_http_cp_res_header_filter_core(ngx_http_request_t *request, int filter_mode)
 
     if (final_res == NGX_HTTP_FORBIDDEN) {
         handle_inspection_success(session_data_p);
-        return ngx_http_cp_finalize_rejected_request(request, 1);
+        return ngx_http_cp_finalize_rejected_request(request, REJECTED_RESPONSE);
     }
 
     if (final_res != NGX_OK) {
@@ -1166,6 +1178,8 @@ ngx_http_cp_res_body_filter_core(ngx_http_request_t *request, ngx_chain_t *body_
     ngx_chain_t *chain_elem = NULL;
     ngx_int_t final_res;
     int is_last_decompressed_part = 0;
+    int res;
+    ngx_int_t is_held;
     struct timespec hook_time_begin;
 
     set_current_session_id(0);
@@ -1508,12 +1522,36 @@ ngx_http_cp_res_body_filter_core(ngx_http_request_t *request, ngx_chain_t *body_
                 "Warning: encountered response body chain element of size 0 with memory flag enabled");
         }
         clock_gettime(CLOCK_REALTIME, &hook_time_begin);
-        if (!ngx_cp_run_in_thread_timeout(
+        res = ngx_cp_run_in_thread_timeout(
             ngx_http_cp_res_body_filter_thread,
             (void*)&ctx,
             res_body_thread_timeout_msec,
-            "ngx_http_cp_res_body_filter_thread")
-        ) {
+            "ngx_http_cp_res_body_filter_thread"
+        );
+
+        if (res && session_data_p->verdict == TRAFFIC_VERDICT_DELAYED) {
+            // The thread has ended, so its time limit does not include the time until the verdict comes.
+            is_held = ngx_http_cp_hold_verdict(&ctx);
+            if (is_held && ctx.is_end_open) {
+                res = ngx_cp_run_in_thread_timeout(
+                    ngx_http_cp_res_end_transaction_thread,
+                    (void*)&ctx,
+                    res_body_thread_timeout_msec,
+                    "ngx_http_cp_res_end_transaction_thread"
+                );
+                if (res && session_data_p->verdict == TRAFFIC_VERDICT_DELAYED) is_held = ngx_http_cp_hold_verdict(&ctx);
+            }
+            if (!is_held) {
+                updateMetricField(HOLD_THREAD_TIMEOUT, 1);
+                if (fail_mode_hold_verdict == NGX_OK) {
+                    return ngx_http_next_response_body_filter(request, body_chain);
+                }
+                return ngx_http_filter_finalize_request(request, &ngx_http_cp_attachment_module, NGX_HTTP_FORBIDDEN);
+            }
+        }
+
+        // A blocking verdict also counts if the end of the response was not sent in time
+        if (!res && ctx.res != NGX_HTTP_FORBIDDEN) {
             // failed to execute thread task, or it timed out
             session_data_p->verdict = fail_mode_verdict == NGX_OK ? TRAFFIC_VERDICT_ACCEPT : TRAFFIC_VERDICT_DROP;
             if (filter_mode == ASYNC_FILTER) {
@@ -1554,9 +1592,12 @@ ngx_http_cp_res_body_filter_core(ngx_http_request_t *request, ngx_chain_t *body_
         if (ctx.should_return_next_filter) {
             return ngx_http_next_response_body_filter(request, body_chain);
         }
-        if (was_transaction_timedout(session_data_p)) {
-            session_data_p->verdict = fail_mode_verdict == NGX_OK ? TRAFFIC_VERDICT_ACCEPT : TRAFFIC_VERDICT_DROP;
+        // A final verdict also counts after the time limit.
+        if (session_data_p->verdict == TRAFFIC_VERDICT_INSPECT && was_transaction_timedout(session_data_p)) {
             fini_cp_session_data(session_data_p);
+            if (session_data_p->verdict == TRAFFIC_VERDICT_DROP) {
+                return ngx_http_filter_finalize_request(request, &ngx_http_cp_attachment_module, NGX_HTTP_FORBIDDEN);
+            }
             return ngx_http_next_response_body_filter(request, body_chain);
         }
         if (ctx.chain_offset == 0) ctx.chain_part_number++;
