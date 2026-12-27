@@ -3,6 +3,7 @@
 /// @file ngx_cp_decider_answer.c
 #include "ngx_cp_decider_answer.h"
 
+#include "ngx_cp_decider.h"
 #include "ngx_cp_decider_page.h"
 #include "ngx_http_cp_attachment_module.h"
 
@@ -116,7 +117,6 @@ make_page(ngx_http_request_t *r, const DeciderAnswer *answer)
 static ngx_int_t
 set_headers(ngx_http_request_t *r, const DeciderAnswer *answer, const ngx_buf_t *page)
 {
-    static const ngx_str_t no_store = ngx_string("no-store");
     ngx_str_t seconds;
 
     ngx_http_clean_header(r);
@@ -127,7 +127,6 @@ set_headers(ngx_http_request_t *r, const DeciderAnswer *answer, const ngx_buf_t 
     if (page != NULL) {
         ngx_str_set(&r->headers_out.content_type, "text/html; charset=utf-8");
         r->headers_out.content_type_len = sizeof("text/html") - 1;
-        if (add_header(r, "Cache-Control", &no_store) != NGX_OK) return NGX_ERROR;
     }
     if (answer->form == DECIDER_FORM_REDIRECT && add_location(r, answer) != NGX_OK) return NGX_ERROR;
     if ((answer->flags & DECIDER_FLAG_ID_HEADER) && answer->id.len > 0 &&
@@ -168,3 +167,68 @@ ngx_cp_decider_write_answer(ngx_http_request_t *r, const DeciderAnswer *answer)
     r->header_only = 1; // the caller in nginx sends no page of its own
     return rc;
 }
+
+// ---------------------------------------------------------------- no storing
+
+static ngx_http_output_header_filter_pt next_header_filter;
+
+/// @brief Checks if a header says how long an answer can be stored, or if a stored one is still valid.
+static ngx_flag_t
+is_about_storing(const ngx_str_t *name)
+{
+    static const ngx_str_t names[] = {
+        ngx_string("Cache-Control"), ngx_string("Expires"), ngx_string("ETag"), ngx_string("Last-Modified")
+    };
+    ngx_uint_t i;
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (name->len == names[i].len && ngx_strncasecmp(name->data, names[i].data, name->len) == 0) return 1;
+    }
+    return 0;
+}
+
+/// @brief The filter of the response header behind the one for expires and add_header. An answer of this module is never
+/// stored, whatever its location says. Other headers of the location stay.
+static ngx_int_t
+no_store_filter(ngx_http_request_t *r)
+{
+    static const ngx_str_t no_store = ngx_string("no-store");
+    ngx_list_part_t *part;
+    ngx_table_elt_t *header;
+    ngx_uint_t i;
+
+    if (!ngx_cp_decider_is_answer(r)) return next_header_filter(r);
+    for (part = &r->headers_out.headers.part; part != NULL; part = part->next) {
+        for (header = part->elts, i = 0; i < part->nelts; i++) {
+            if (is_about_storing(&header[i].key)) header[i].hash = 0; // nginx leaves it out
+        }
+    }
+    r->headers_out.cache_control = NULL;
+    r->headers_out.expires = NULL;
+    r->headers_out.etag = NULL;
+    r->headers_out.last_modified = NULL;
+    r->headers_out.last_modified_time = -1;
+    if (add_header(r, "Cache-Control", &no_store) != NGX_OK) return NGX_ERROR;
+    return next_header_filter(r);
+}
+
+static ngx_int_t
+init_no_store_filter(ngx_conf_t *cf)
+{
+    (void)cf;
+    next_header_filter = ngx_http_top_header_filter;
+    ngx_http_top_header_filter = no_store_filter;
+    return NGX_OK;
+}
+
+static ngx_http_module_t no_store_context = { .postconfiguration = init_no_store_filter };
+
+/// It has a module of its own, because nginx gives each module one place among the filters. See ngx_modules.c.
+ngx_module_t ngx_http_cp_no_store_filter_module = {
+    NGX_MODULE_V1,
+    &no_store_context,
+    NULL,
+    NGX_HTTP_MODULE,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    NGX_MODULE_V1_PADDING
+};

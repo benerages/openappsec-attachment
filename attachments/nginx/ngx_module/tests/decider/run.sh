@@ -658,6 +658,30 @@ def error_page_does_not_replace_the_answer():
     check(answer[0] == 503 and answer[2] == b"", "the answer is", answer)
     setup.finish()
 
+def an_answer_is_not_stored():
+    added = """expires 30d; add_header X-Own mine always; add_header Cache-Control public always;
+        add_header ETag '"v1"' always; add_header Last-Modified "Mon, 28 Sep 1970 06:00:00 GMT" always;"""
+    setup = Setup(configuration(server=added, location=RUST + "waf_agent_down block;", timeout="1s"))
+
+    def own_of(headers):
+        return {name: value for name, value in headers if name in ("expires", "etag", "last-modified", "x-own")}
+
+    cases = (("form=2; status=307; location=/x", 307), ("form=1", 403), ("form=1; status=200", 200), ("status=200", 200),
+             ("status=403", 403), ("head=none; end=none", 503))
+    for protocol in PROTOCOLS:
+        for i, (peer, expected) in enumerate(cases):
+            status, headers, content = setup.nginx.curl(
+                protocol, f"/stored/{i}", peer if "head" in peer else "head=block; " + peer)
+            stored = value_of(headers, "cache-control")
+            check(status == expected and stored == "no-store" and own_of(headers) == {"x-own": "mine"},
+                  protocol, peer, "gives", status, headers)
+            check(("</html>" in content.decode()) == ("form=1" in peer), "the content is", content)
+    # What passes keeps the headers of its location
+    status, headers, _ = setup.nginx.request("/passes", "head=pass")
+    check(status == 200 and sorted(value for name, value in headers if name == "cache-control") == ["max-age=2592000", "public"]
+          and len(own_of(headers)) == 4, "what passes has", status, headers)
+    setup.finish()
+
 def a_further_pass_is_a_session():
     setup = Setup(configuration(more=f"""
         location /twice/ {{ {RUST} try_files /none @again; }}
@@ -690,6 +714,8 @@ def a_further_pass_is_a_session():
 def a_pass_after_the_answer_ends():
     setup = Setup(configuration(more=f"""
         location /then/ {{ {RUST} {BEHIND} post_action @then; }}
+        location /gif {{ {RUST} empty_gif; post_action @gif; }}
+        location @gif {{ {RUST} empty_gif; }}
         location @then {{ {RUST} rewrite ^ /after/$uri break; {BEHIND} }}"""))
     for peer, status in (("head=pass", 200), ("head=block", 403)):
         with setup.nginx.connect(5) as s:
@@ -697,7 +723,21 @@ def a_pass_after_the_answer_ends():
                 check(ask_again(s, f"/then/{status}/{i}", peer)[0] == status, "the status of", peer, i)
             setup.peer.finished(f"/then/{status}/", 4)
     check(behind_saw("/after//then/200/0"), "the second pass is not at the server")
-    setup.finish_with(passed=4, blocked=4)
+    # As without the module, it does not need the client any more
+    with setup.nginx.connect(5) as s:
+        check(ask_again(s, "/then/left", "head=pass; wait=500")[0] == 200, "the status before the client leaves")
+    setup.peer.finished("/then/left", 2)
+    until(5, "the server has the pass after a client that left", lambda: behind_saw("/after//then/left"))
+    # The first pass has dropped the body
+    with setup.nginx.connect(5) as s:
+        s.sendall(b"GET /gif/1 HTTP/1.1\r\nHost: a.example.com\r\nX-Peer: head=pass\r\nTransfer-Encoding: chunked\r\n\r\n"
+                  b"1\r\nx\r\n0\r\n\r\n")
+        check(read_answer(s)[0] == 200, "the status of a request with a body")
+    check(setup.nginx.curl("2", "/gif/2", "head=pass", "-X", "GET", "-d", "x")[0] == 200, "the status with HTTP/2")
+    for i in range(1, 3):
+        sessions = setup.peer.finished(f"/gif/{i}", 2)
+        check([s[0].fields["flags"] for s in sessions] == ["2", "1"], "the flags are", sessions)
+    setup.finish_with(passed=10, blocked=4)
 
 def new_requests_wait_for_the_greeting():
     setup = Setup(mode="slow-greeting")
@@ -873,7 +913,8 @@ CASES = [
     wrong_directives_are_refused, the_messages_have_their_fields, a_blocked_head_needs_no_body, each_form_over_each_protocol,
     a_request_without_a_body_takes_either_step, the_agent_is_not_there, a_silent_agent_costs_the_time_once,
     other_requests_go_on, too_long_is_refused, satisfy_any_does_not_skip_the_check, error_page_does_not_replace_the_answer,
-    a_further_pass_is_a_session, a_pass_after_the_answer_ends, new_requests_wait_for_the_greeting, a_reload_keeps_the_waiting_requests,
+    an_answer_is_not_stored, a_further_pass_is_a_session, a_pass_after_the_answer_ends, new_requests_wait_for_the_greeting,
+    a_reload_keeps_the_waiting_requests,
     an_old_worker_gives_its_place_back, a_client_that_leaves_frees_everything,
     an_answer_that_is_not_valid_ends_the_connection, many_verdicts_at_once, an_old_agent_is_logged_once,
     rust_sites_need_no_cpp_agent, without_the_engine_nothing_is_opened, the_numbers_add_up,

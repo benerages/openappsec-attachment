@@ -19,18 +19,24 @@
 #include <ngx_core.h>
 
 extern ngx_module_t  ngx_http_cp_attachment_module;
+extern ngx_module_t  ngx_http_cp_no_store_filter_module;
 
 ngx_module_t *ngx_modules[] = {
     &ngx_http_cp_attachment_module,
+    &ngx_http_cp_no_store_filter_module,
     NULL
 };
 
 char *ngx_module_names[] = {
     "ngx_http_cp_attachment_module",
+    "ngx_http_cp_no_store_filter_module",
     NULL
 };
 
+// Each module comes before the ones behind it in this list. The filter of a module that comes earlier runs later.
 char *ngx_module_order[] = {
+    "ngx_http_cp_no_store_filter_module",
+    "ngx_http_headers_filter_module",
     "ngx_http_cp_attachment_module",
     "ngx_http_copy_filter_module",
     NULL

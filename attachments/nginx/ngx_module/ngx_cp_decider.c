@@ -83,6 +83,7 @@ typedef struct {
     unsigned further:1; ///< A pass after an internal redirect.
     unsigned has_body:1;
     unsigned answer_due:1; ///< The next response header is replaced by the answer.
+    unsigned is_answer:1; ///< The response header is the one of the answer.
     DeciderAnswer answer;
 } Decision;
 
@@ -817,6 +818,9 @@ static ngx_flag_t
 has_body(const ngx_http_request_t *r)
 {
     if (r->discard_body || !is_body_announced(r)) return 0;
+#if (NGX_HTTP_V2)
+    if (r->stream != NULL && r->stream->skip_data) return 0; // the mark of HTTP/2 for a body that is dropped
+#endif
     return r->request_body == NULL || r->request_body->bufs != NULL || r->request_body->rest != 0;
 }
 
@@ -849,7 +853,7 @@ begin_pass(Decision *d)
     d->segments = 0;
     d->sent = d->cleared = 0;
     d->active = 1;
-    d->no_room = d->went_on = d->waits = d->decided = d->answer_due = 0;
+    d->no_room = d->went_on = d->waits = d->decided = d->answer_due = d->is_answer = 0;
     d->further = r->internal;
     d->has_body = has_body(r);
     counters[SESSIONS]++;
@@ -928,7 +932,7 @@ wait_for_head(ngx_http_request_t *r)
 {
     Decision *d = find_decision(r);
 
-    if (is_cancelled(r)) {
+    if (!r->post_action && is_cancelled(r)) {
         ngx_http_finalize_request(r, NGX_HTTP_CLIENT_CLOSED_REQUEST);
         return;
     }
@@ -978,8 +982,8 @@ ngx_cp_decider_handler(ngx_http_request_t *r)
         return NGX_DONE;
     }
 
-    // A client that leaves is seen while the request waits
-    r->read_event_handler = ngx_http_test_reading;
+    // A client that leaves is seen while the request waits. A pass after the answer does not need the client.
+    r->read_event_handler = r->post_action ? ngx_http_block_reading : ngx_http_test_reading;
     r->write_event_handler = wait_for_head;
     if (read->ready) {
         ngx_post_event(read, &ngx_posted_events);
@@ -995,6 +999,14 @@ ngx_cp_decider_handler(ngx_http_request_t *r)
     return NGX_AGAIN;
 }
 
+ngx_flag_t
+ngx_cp_decider_is_answer(ngx_http_request_t *r)
+{
+    Decision *d = r == r->main ? find_decision(r) : NULL;
+
+    return d != NULL && d->is_answer;
+}
+
 ngx_int_t
 ngx_cp_decider_header_filter(ngx_http_request_t *r)
 {
@@ -1002,5 +1014,6 @@ ngx_cp_decider_header_filter(ngx_http_request_t *r)
 
     if (d == NULL || !d->answer_due) return ngx_http_next_response_header_filter(r);
     d->answer_due = 0;
+    d->is_answer = 1;
     return ngx_cp_decider_write_answer(r, &d->answer);
 }

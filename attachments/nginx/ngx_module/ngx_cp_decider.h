@@ -51,4 +51,10 @@ ngx_flag_t ngx_cp_decider_owns(ngx_http_request_t *r);
 ///
 ngx_int_t ngx_cp_decider_header_filter(ngx_http_request_t *r);
 
+///
+/// @brief Checks if the response header of the request is the one of an answer of this module.
+/// @param[in] r NGINX request, also a subrequest.
+///
+ngx_flag_t ngx_cp_decider_is_answer(ngx_http_request_t *r);
+
 #endif // __NGX_CP_DECIDER_H__
