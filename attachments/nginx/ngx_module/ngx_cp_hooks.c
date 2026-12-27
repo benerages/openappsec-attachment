@@ -1885,8 +1885,7 @@ ngx_http_cp_req_header_handler(ngx_http_request_t *request)
 ngx_int_t
 ngx_http_cp_req_body_filter(ngx_http_request_t *request, ngx_chain_t *request_body_chain)
 {
-    // A request gets here only with a decision that does not need its body
-    if (ngx_cp_decider_owns(request)) return ngx_http_next_request_body_filter(request, request_body_chain);
+    if (ngx_cp_decider_owns(request)) return ngx_cp_decider_body_filter(request, request_body_chain);
 
 #ifdef NGINX_ASYNC_SUPPORTED
     if (is_ngx_cp_async_mode_enabled_for_request(request)) {

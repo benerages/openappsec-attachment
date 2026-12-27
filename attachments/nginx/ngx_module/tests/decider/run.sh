@@ -30,11 +30,13 @@ cc -std=c11 -Wall -Wextra -Werror -O2 -static "$here/behind.c" -o "$dir/behind" 
 mkdir "$dir/tls"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=a.example.com \
   -keyout "$dir/tls/key.pem" -out "$dir/tls/cert.pem" 2>/dev/null
+mkdir "$dir/data"
+head -c 1048576 /dev/urandom > "$dir/data/chunk"
 chmod -R a+rX "$dir"
 docker network create --label "$label" "$label" >/dev/null
 
 cat > "$dir/driver.py" <<'EOF2'
-import collections, concurrent.futures, os, re, socket, subprocess, sys, time
+import collections, concurrent.futures, os, re, shlex, socket, subprocess, sys, threading, time, zlib
 
 DIR, LABEL, NGINX_IMAGE = sys.argv[1:4]
 WANTED = sys.argv[4:]
@@ -188,6 +190,7 @@ http {{
   {http}
   log_format short "$status $request_uri";
   access_log /dev/stdout short;
+  client_body_temp_path /tmp/bodies; client_max_body_size 0; proxy_read_timeout 300s;
   server {{
     listen 80; listen 443 quic; listen 443 ssl; http2 on;
     server_name a.example.com;
@@ -201,7 +204,7 @@ http {{
 """
 
 class Nginx(Container):
-    def __init__(self, folder, conf, options=()):
+    def __init__(self, folder, conf, options=(), memory=None):
         path = os.path.join(folder, "nginx.conf")
         with open(path, "w") as file:
             file.write(conf)
@@ -209,8 +212,8 @@ class Nginx(Container):
         super().__init__(
             "nginx", NGINX_IMAGE, "-p", "127.0.0.1::80", "-v", f"{path}:/etc/nginx/nginx.conf:ro",
             "-v", f"{folder}:/run/oas", "-v", f"{DIR}/tls:/tls:ro", *report_options(), *options,
-            memory="1536m" if IS_ASAN else "1g")
-        self.curl_container = None
+            memory=memory or ("1536m" if IS_ASAN else "1g"))
+        self.curl_container, self.lock = None, threading.Lock()
         address = until(30, "nginx starts", lambda: docker("port", self.name, "80", fails=True).stdout)
         self.port = int(address.split("\n")[0].rsplit(":", 1)[1])
         until(30, "nginx answers", self.answers)
@@ -237,17 +240,55 @@ class Nginx(Container):
             s.sendall("\r\n".join([f"{method} {path} HTTP/1.1", *fields, "", ""]).encode() + body)
             return read_answer(s)
 
-    def curl(self, protocol, path, peer="", *options, seconds=20, beside=None):
-        """The same with curl over one of the protocols. beside is a second request at the same time on the connection"""
+    def curl_target(self, protocol):
+        with self.lock:
+            self.start_curl()
+        url = "https://a.example.com" if protocol == "3" else "http://a.example.com"
+        how = {"1": "--http1.1", "2": "--http2-prior-knowledge", "3": "--http3-only"}[protocol]
+        return url, [how, "--resolve", "a.example.com:443:127.0.0.1", "--resolve", "a.example.com:80:127.0.0.1"]
+
+    def start_curl(self):
         if self.curl_container is None:
             pull(CURL_IMAGE)
             name = self.name + "-curl"
             docker("run", "-d", "--rm", "--name", name, "--label", LABEL, "--network", f"container:{self.name}",
-                   "--memory", "128m", "--memory-swap", "128m", "--entrypoint", "sleep", CURL_IMAGE, "100000")
+                   "-v", f"{DIR}/data:/data:ro", "--tmpfs", "/tmp:exec",
+                   "--memory", "256m", "--memory-swap", "256m", "--entrypoint", "sleep", CURL_IMAGE, "100000")
             self.curl_container = name
-        url = "https://a.example.com" if protocol == "3" else "http://a.example.com"
-        how = {"1": "--http1.1", "2": "--http2-prior-knowledge", "3": "--http3-only"}[protocol]
-        same = [how, "--resolve", "a.example.com:443:127.0.0.1", "--resolve", "a.example.com:80:127.0.0.1"]
+
+    def upload(self, protocol, path, peer, body, method="POST", with_length=True, seconds=60, headers=()):
+        """A request with a Body, over one of the protocols: status, headers and content"""
+        fields = [f"X-Peer: {peer}", *headers]
+        if protocol != "1":
+            url, same = self.curl_target(protocol)
+            if with_length:
+                fields.append(f"Content-Length: {body.length}")
+            wanted = [part for field in fields for part in ("-H", field)]
+            command = shlex.join(["curl", "-ski", "-m", str(seconds), *same, *wanted, "-X", method, "-T", "-", url + path])
+            result = docker("exec", self.curl_container, "sh", "-c", f"{body.shell()} 2>/dev/null | {command}",
+                            fails=True, timeout=seconds + 30)
+            check(result.stdout.startswith("HTTP/"), "curl ends with", result.returncode, result.stdout)
+            return split_answer(result.stdout.replace("\r\n", "\n").replace("\n", "\r\n").encode())
+        fields.append(f"Content-Length: {body.length}" if with_length else "Transfer-Encoding: chunked")
+        with self.connect(seconds) as s:
+            head = "\r\n".join([f"{method} {path} HTTP/1.1", "Host: a.example.com", "Connection: close", *fields, "", ""])
+            s.sendall(head.encode())
+
+            def send():
+                try:
+                    for part in body.parts():
+                        s.sendall(part if with_length else b"%x\r\n%b\r\n" % (len(part), part))
+                    if not with_length:
+                        s.sendall(b"0\r\n\r\n")
+                except OSError:
+                    pass # the answer came before the end
+            sender = threading.Thread(target=send, daemon=True)
+            sender.start()
+            return read_answer(s)
+
+    def curl(self, protocol, path, peer="", *options, seconds=20, beside=None):
+        """The same with curl over one of the protocols. beside is a second request at the same time on the connection"""
+        url, same = self.curl_target(protocol)
         command = ["curl", "-ski", "-m", str(seconds), *same, "-H", f"X-Peer: {peer}", *options, url + path]
         if beside:
             command += ["-Z", "--next", "-sk", *same, "-H", f"X-Peer: {beside[1]}", url + beside[0]]
@@ -269,6 +310,67 @@ class Nginx(Container):
         if self.curl_container is not None:
             docker("rm", "-f", self.curl_container, fails=True)
         super().remove()
+
+with open(os.path.join(DIR, "data", "chunk"), "rb") as file:
+    CHUNK = file.read()
+
+class Body:
+    """A body of a beginning, so many bytes of CHUNK over and over, and an end. It is made while it is sent"""
+    count = 0
+
+    def __init__(self, begin=b"", size=0, end=b"", pieces=1, pause=0, pause_at_end=0):
+        self.begin, self.size, self.end, self.pieces, self.pause, self.pause_at_end = begin, size, end, pieces, pause, pause_at_end
+        self.length = len(begin) + size + len(end)
+
+    def middle(self):
+        for at in range(0, self.size, len(CHUNK)):
+            yield CHUNK[:self.size - at]
+
+    def crc(self):
+        crc = zlib.crc32(self.begin)
+        for part in self.middle():
+            crc = zlib.crc32(part, crc)
+        return zlib.crc32(self.end, crc)
+
+    def parts(self):
+        if self.begin:
+            yield self.begin
+        if self.pieces > 1:
+            middle = b"".join(self.middle())
+            step = -(-len(middle) // self.pieces)
+            for at in range(0, len(middle), step):
+                yield middle[at:at + step]
+                time.sleep(self.pause)
+        else:
+            yield from self.middle()
+        if self.end:
+            yield self.end
+        time.sleep(self.pause_at_end)
+
+    def shell(self):
+        """The commands that write the same in the container of curl"""
+        Body.count += 1
+        name = os.path.join(DIR, "data", str(Body.count))
+        for kind, content in (("begin", self.begin), ("end", self.end)):
+            with open(f"{name}.{kind}", "wb") as file:
+                file.write(content)
+            os.chmod(file.name, 0o644)
+        inside = f"/data/{Body.count}"
+        whole = f"for i in $(seq {-(-self.size // len(CHUNK))}); do cat /data/chunk; done | head -c {self.size}"
+        if self.pieces > 1:
+            step = -(-self.size // self.pieces)
+            whole = f"{whole} > /tmp/{Body.count}; for i in $(seq 0 {self.pieces - 1}); do " \
+                    f"dd if=/tmp/{Body.count} bs={step} skip=$i count=1; sleep {self.pause}; done"
+        return f"{{ cat {inside}.begin; {whole}; cat {inside}.end; sleep {self.pause_at_end}; }}"
+
+def multipart(size, last="value", **options):
+    """A form with a field, a file and one more field"""
+    begin = (b'--limit\r\nContent-Disposition: form-data; name="first"\r\n\r\nvalue\r\n--limit\r\nContent-Disposition: form-data; '
+             b'name="file"; filename="photo.jpg"\r\nContent-Type: image/jpeg\r\n\r\n')
+    end = f'\r\n--limit\r\nContent-Disposition: form-data; name="last"\r\n\r\n{last}\r\n--limit--\r\n'.encode()
+    return Body(begin, size, end, **options)
+
+FORM = ["Content-Type: multipart/form-data; boundary=limit"]
 
 def pull(image):
     if docker("image", "inspect", image, fails=True).returncode != 0:
@@ -309,13 +411,13 @@ class Setup:
     """A new peer and a new nginx"""
     count = 0
 
-    def __init__(self, conf=None, mode="answer", other=None, options=()):
+    def __init__(self, conf=None, mode="answer", other=None, options=(), memory=None):
         Setup.count += 1
         self.folder = os.path.join(DIR, f"case{Setup.count}")
         os.mkdir(self.folder)
         os.chmod(self.folder, 0o755)
         self.peer = Peer(self.folder, mode, other=other) if mode else None
-        self.nginx = Nginx(self.folder, conf or configuration(), options)
+        self.nginx = Nginx(self.folder, conf or configuration(), options, memory)
         current.append(self)
 
     def finish(self):
@@ -345,6 +447,21 @@ class Setup:
 def together(function, arguments, threads=50):
     with concurrent.futures.ThreadPoolExecutor(threads) as pool:
         return list(pool.map(lambda argument: function(*argument), arguments))
+
+def behind_got(path, count=1):
+    """What the server behind had at the end of each request with this address: bytes, if it is complete, and the CRC-32"""
+    def ready():
+        found = re.findall(rf" end {re.escape(path)} bytes=(\d+) complete=(\d) crc=(\d+)$", behind.read("out"), re.M)
+        return found if len(found) >= count else None
+    return [tuple(int(value) for value in found) for found in until(20, f"the end of {path} at the server", ready)]
+
+def body_of(session):
+    """What the peer got: the bytes of all pieces, and the CRC-32 if the end came"""
+    end = [m for m in session if m.kind == END]
+    return sum(int(m.fields["length"]) for m in session if m.kind == BODY), int(end[0].fields["crc"]) if end else None
+
+def crc(data):
+    return zlib.crc32(data)
 
 def behind_saw(path):
     """If a request with this address came to the server behind"""
@@ -448,9 +565,6 @@ def a_blocked_head_needs_no_body():
         check(not behind_saw(path), "the server behind got the request")
         session, = setup.peer.finished(path)
         check(kinds(session) == [START, HEADERS, VERDICT, DONE] and done(session) == (0, 2, 406), "the messages are", session)
-    # A body that cannot be judged yet does not pass
-    status, _, _ = nginx.request("/upload/3", "head=go", method="POST", body=b"a" * 10)
-    check(status == 503 and not behind_saw("/upload/3"), "the status is", status)
     # Without a body, the connection can be used again
     with nginx.connect() as s:
         for i in range(3):
@@ -824,10 +938,11 @@ def a_client_that_leaves_frees_everything():
     setup.finish_with(blocked=1, aborted=2 * len(PROTOCOLS), passed=2 * ("3" in PROTOCOLS))
 
 def an_answer_that_is_not_valid_ends_the_connection():
-    names = ("short", "kind", "twice", "cleared-first", "cleared-too-much", "position")
+    names = ("short", "kind", "twice", "cleared-first", "cleared-too-much", "position", "cleared-back")
     setup = Setup(configuration(location=RUST + "waf_agent_down block;"))
     for i, name in enumerate(names):
-        seconds, answer = timed(setup.nginx.request, f"/bad/{name}", f"bad={name}; head=go; end=pass")
+        seconds, answer = timed(setup.nginx.request, f"/bad/{name}", f"bad={name}; head=go; end=pass; later=2000",
+                                method="POST" if name == "cleared-back" else "GET", body=b"abc" if name == "cleared-back" else b"")
         check(answer[0] == 503 and seconds < 2.5, name, "gives", answer[0], "after", seconds)
         until(5, "the connection ends", lambda: setup.peer.ended() == i + 1)
         until(5, "it connects again", lambda: setup.nginx.request("/x", "head=block")[0] == 403)
@@ -909,6 +1024,436 @@ def the_numbers_add_up():
     check(len(setup.peer.finished("/n/", 500)) == 500, "sessions")
     setup.finish_with(blocked=300, passed=200)
 
+# Two locations: /on/ collects a body before it goes on, /off/ does not. The server behind gets the rest of the path.
+MODES = "".join(f"location /{name}/ {{ {RUST} proxy_request_buffering {name}; proxy_pass http://behind:8080/; }}\n"
+                for name in ("on", "off"))
+GO = "head=go; "
+
+def bodies(more="", **options):
+    return configuration(more=MODES + more, **options)
+
+def a_body_waits_for_its_verdict():
+    setup = Setup(bodies())
+    nginx, peer = setup.nginx, setup.peer
+    passed = blocked = 0
+    for size in 0, 3, 1024, 1025, 100000, 300000:
+        for mode in "on", "off":
+            body = Body(size=size)
+            for with_length in (True, False):
+                if with_length and size == 0:
+                    continue
+                name = f"/waits/{size}/{mode}/{int(with_length)}"
+                answers = [nginx.upload("1", f"/{mode}{name}/{end}", GO + f"end={end}", body, with_length=with_length)[0]
+                           for end in ("pass", "block")]
+                check(answers == [200, 403], name, "gives", answers)
+                check(behind_got(name + "/pass") == [(size, 1, body.crc())], name, "at the server", behind_got(name + "/pass"))
+                for session in peer.finished(name, 2):
+                    check(body_of(session) == (size, body.crc()), name, "at the peer", body_of(session))
+                    check(session[0].fields["flags"] == "2" and done(session)[0] == ENDED, session[0], done(session))
+                    check(all(int(m.fields["length"]) <= 32760 for m in session if m.kind == BODY), "a piece is too long")
+                if mode == "on":
+                    check(not behind_saw(name + "/block"), "the server got a blocked request")
+                elif behind_saw(name + "/block"):
+                    check(behind_got(name + "/block")[0][1] == 0, "a blocked request is complete at the server")
+                passed, blocked = passed + 1, blocked + 1
+    setup.finish_with(passed=passed, blocked=blocked)
+
+def the_end_of_a_stream_can_come_on_its_own():
+    setup = Setup(bodies())
+    count = 0
+    for protocol in set(PROTOCOLS) & {"2", "3"}:
+        for block in False, True:
+            body = Body(b"a" * 3000, end=b"wrong" if block else b"right", pause_at_end=1)
+            paths = [f"/alone/{protocol}/{int(block)}/{i}" for i in range(10)]
+            answers = together(setup.nginx.upload, [(protocol, "/off" + path, GO + "find=wrong", body) for path in paths], threads=5)
+            check([a[0] for a in answers] == [403 if block else 200] * 10, protocol, "the statuses are", [a[0] for a in answers])
+            count += 10
+            for path in paths:
+                session, = setup.peer.finished(path)
+                last = max(m.at for m in session if m.kind == BODY)
+                if block:
+                    check(not behind_saw(path) or behind_got(path)[0][1] == 0, "a blocked request is complete at the server")
+                    continue
+                end, = (m.at for m in session if m.kind == END)
+                check(end - last > 700, "curl ends the stream", end - last, "ms after the last byte, so this shows nothing")
+                check(behind_got(path) == [(body.length, 1, body.crc())], "the server got", behind_got(path))
+                complete = int(re.search(rf"(\d+) end {path} ", behind.read("out"))[1])
+                check(complete >= next(m.at for m in session if m.kind == VERDICT and m.fields["step"] == "2"),
+                      "the request is complete before its verdict")
+    setup.finish_with(**({"passed": count // 2, "blocked": count // 2} if count else {}))
+
+def a_field_after_a_file_is_examined():
+    setup = Setup(bodies())
+    for protocol in PROTOCOLS:
+        for mode in "on", "off":
+            path = f"/{mode}/field/{protocol}{mode}"
+            status = setup.nginx.upload(protocol, path, GO + "find=wrong", multipart(20 << 20, "wrong"), headers=FORM)[0]
+            check(status == 403, path, "gives", status)
+            session, = setup.peer.finished(path)
+            check(done(session)[1:] == (2, 403), "done is", done(session))
+            behind_path = path[len(mode) + 1:]
+            check(not behind_saw(behind_path) or mode == "off" and behind_got(behind_path)[0][1] == 0, "the server got it")
+    setup.finish_with(blocked=2 * len(PROTOCOLS))
+
+def parts_at_server(path):
+    return [int(n) for n in re.findall(rf" part {re.escape(path)} bytes=(\d+)$", behind.read("out"), re.M)]
+
+def only_cleared_bytes_go_on():
+    setup = Setup(bodies())
+    body = Body(size=200000)
+    for with_length, last in ((True, 200000 - 1024), (False, 200000)):
+        path = f"/steps/{int(with_length)}"
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            answer = pool.submit(setup.nginx.upload, "1", "/off" + path, GO + "clear=70001; more=1500; later=2500", body,
+                                 with_length=with_length)
+            until(10, "the cleared bytes are at the server", lambda: 70001 in parts_at_server(path))
+            time.sleep(0.7)
+            check(max(parts_at_server(path)) == 70001, "the server has", max(parts_at_server(path)))
+            until(10, "everything that is cleared is there", lambda: max(parts_at_server(path)) >= last)
+            time.sleep(0.3)
+            check(max(parts_at_server(path)) == last and not answer.done(), "the server has", max(parts_at_server(path)))
+            check(answer.result()[0] == 200 and behind_got(path) == [(200000, 1, body.crc())], "the end is", answer.result())
+    # Many bytes that are not cleared do not stop the reading, and an agent that does not clear them costs its time
+    path = "/steps/much"
+    body = Body(size=10 << 20)
+    status = setup.nginx.upload("1", "/off" + path, GO + "clear=1", body)[0]
+    check(status == 200 and behind_got(path) == [(body.length, 1, body.crc())], "the status is", status)
+    setup.finish_with(passed=3)
+    setup.remove()
+    setup = Setup(bodies(timeout="1s"))
+    body = Body(size=40 << 20)
+    status = setup.nginx.upload("1", "/off/steps/limit", GO + "clear=1", body)[0]
+    session, = setup.peer.sessions("/steps/limit")
+    check(status == 200 and behind_got("/steps/limit") == [(body.length, 1, body.crc())] and 16 << 20 < body_of(session)[0] < 18 << 20,
+          "the status is", status, "and the peer got", body_of(session))
+    setup.finish_with(down_timeout=1)
+
+def a_blocked_body_ends_the_connection_to_the_server():
+    setup = Setup(bodies())
+    for protocol in PROTOCOLS:
+        path = f"/steps/blocked/{protocol}"
+        body = Body(size=300000, end=b"wrong", pieces=3, pause=0.5)
+        status, headers, content = setup.nginx.upload(protocol, "/off" + path, GO + "find=wrong; form=1; status=406", body)
+        check(status == 406 and b"</html>" in content and value_of(headers, "x-event-id"), "the answer is", status, content[:100])
+        got, = behind_got(path)
+        check(100000 <= got[0] < 300005 and got[1] == 0, "the server got", got)
+        check(setup.nginx.statuses("/off" + path) == [406], "the log has", setup.nginx.statuses("/off" + path))
+    # The verdict can come before the server is connected, and before the client has sent anything
+    status = setup.nginx.upload("1", "/on/early/", GO + "early=block; at=1", Body(b"a", 100000, pieces=100, pause=0.02))[0]
+    check(status == 403 and not behind_saw("/early/"), "the status is", status)
+    setup.finish_with(blocked=len(PROTOCOLS) + 1)
+
+def a_block_after_the_answer_of_the_server_sends_no_second_header():
+    setup = Setup(bodies(more=f"location /both/ {{ {RUST} proxy_request_buffering off; proxy_buffering off; {BEHIND} }}"))
+    for text, name in (b"wrong", "blocked"), (b"right", "passed"):
+        with setup.nginx.connect(10) as s:
+            s.sendall(f"POST /both/{name} HTTP/1.1\r\nHost: a.example.com\r\nX-Peer: {GO}find=wrong\r\nConnection: close\r\nContent-Length: 5005\r\n\r\n".encode()
+                      + b"a" * 5000)
+            data = b""
+            while b"first" not in data:
+                part = s.recv(65536)
+                check(part, "the connection was closed", data)
+                data += part
+            s.sendall(text)
+            while part := s.recv(65536):
+                data += part
+        check(data.count(b"HTTP/1.1") == 1 and (b"second" in data) == (name == "passed"), name, "gives", data)
+        check(behind_got(f"/both/{name}")[0][1] == int(name == "passed"), "the server got", behind_got(f"/both/{name}"))
+    setup.finish_with(blocked=1, passed=1)
+
+def the_next_request_is_read_from_its_start():
+    setup = Setup(bodies())
+    after = b"GET /next HTTP/1.1\r\nHost: a.example.com\r\nX-Peer: head=block; status=410\r\nConnection: close\r\n\r\n"
+    for mode in "on", "off":
+        for kind, body in ("chunked", b"5\r\nwrong\r\n0\r\n\r\n"), ("length", b"wrong"):
+            field = "Transfer-Encoding: chunked" if kind == "chunked" else "Content-Length: 5"
+            for late in False, True:
+                for end, status in ("pass", 200), ("block", 403):
+                    head = f"POST /{mode}/then/ HTTP/1.1\r\nHost: a.example.com\r\nX-Peer: {GO}end={end}\r\n{field}\r\n\r\n".encode()
+                    with setup.nginx.connect(10) as s:
+                        if late:
+                            s.sendall(head)
+                            time.sleep(0.3)
+                            s.sendall(body + after)
+                        else:
+                            s.sendall(head + body + after)
+                        data = b""
+                        try:
+                            while part := s.recv(65536):
+                                data += part
+                        except ConnectionResetError:
+                            pass
+                    found = [int(n) for n in re.findall(rb"HTTP/1\.1 (\d+)", data)]
+                    # nginx can close the connection after a block, but it never reads the next request from its middle
+                    check(found == [status, 410] or end == "block" and found == [403], mode, kind, late, end, "gives", found)
+    setup.finish()
+
+def an_early_pass_sends_nothing_more():
+    setup = Setup(bodies())
+    for protocol in PROTOCOLS:
+        for mode in "on", "off":
+            for how in "early=pass; at=65536", "head":
+                path = f"/early-pass/{protocol}/{mode}/{'head' if how == 'head' else 'bytes'}"
+                body = Body(size=20 << 20)
+                status = setup.nginx.upload(protocol, f"/{mode}{path}", "head=pass" if how == "head" else GO + how, body,
+                                            method="PUT")[0]
+                check(status == 200 and behind_got(path) == [(body.length, 1, body.crc())], path, "gives", status, behind_got(path))
+                session, = setup.peer.finished(path)
+                check(body_of(session)[0] < (6 << 20 if how != "head" else 1) and END not in kinds(session) and
+                      done(session) == (0, 1, 200), "the peer got", body_of(session), done(session))
+    setup.finish_with(passed=4 * len(PROTOCOLS))
+
+def an_early_answer_of_the_server_passes():
+    setup = Setup(bodies())
+    for protocol in PROTOCOLS:
+        path = f"/early/{100000 + int(protocol)}"
+        body = Body(size=1000000, pieces=10, pause=0.1)
+        status, headers, content = setup.nginx.upload(protocol, "/off" + path, GO + "clear=500000", body)
+        check(status == 503 and value_of(headers, "retry-after") == "7" and content.strip() == b"busy" and
+              value_of(headers, "x-event-id") is None, "the answer is", status, headers, content)
+        session, = setup.peer.finished(path)
+        check(done(session) == (0, 0, 503), "done is", done(session))
+        path = f"/after-early/{protocol}"
+        check(setup.nginx.upload(protocol, "/off" + path, GO, body)[0] == 200, "the next attempt")
+        check(behind_got(path) == [(body.length, 1, body.crc())], "the server got", behind_got(path))
+    setup.finish_with(passed=2 * len(PROTOCOLS))
+
+def streams_are_not_held_back():
+    setup = Setup(bodies(more=f"""location /upgrade/ {{ {RUST} {BEHIND} proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection upgrade; }}
+        location /events/ {{ {RUST} {BEHIND} proxy_buffering off; }}"""))
+    with setup.nginx.connect() as s:
+        s.sendall(f"POST /events/1 HTTP/1.1\r\nHost: a.example.com\r\nX-Peer: {GO}\r\nContent-Length: 3\r\n\r\nabc".encode())
+        data, seen = b"", {}
+        while len(seen) < 5:
+            part = s.recv(65536)
+            check(part, "the stream ended", data)
+            data += part
+            for i in range(5):
+                if f"data: {i}\n\n".encode() in data:
+                    seen.setdefault(i, time.monotonic() * 1000)
+    made = {int(i): int(at) for at, i in re.findall(r"^(\d+) event (\d)$", behind.read("out"), re.M)}
+    check(all(seen[i] < made[i + 1] for i in range(4)), "an event comes after the next one is made", seen, made)
+    with setup.nginx.connect() as s:
+        s.sendall(f"GET /upgrade/2 HTTP/1.1\r\nHost: a.example.com\r\nX-Peer: {GO}\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n".encode())
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += s.recv(65536)
+        for text in b"one", b"two" * 100:
+            s.sendall(text)
+            got = b""
+            while len(got) < len(text):
+                got += s.recv(65536)
+            check(got == text, "the echo is", got)
+    session, = setup.peer.finished("/upgrade/2")
+    check(BODY not in kinds(session), "the peer got", kinds(session))
+    setup.finish_with(passed=2)
+
+def a_refused_login_reads_no_body():
+    login = 'auth_basic "x"; auth_basic_user_file /run/oas/users;'
+    setup = Setup(configuration(more=f"""
+        location /login/ {{ {RUST} {login} {BEHIND} }}
+        location /any/ {{ {RUST} satisfy any; allow all; {login} {BEHIND} }}
+        location /static/ {{ {RUST} empty_gif; }}"""))
+    with open(os.path.join(setup.folder, "users"), "w") as file:
+        file.write("user:{PLAIN}word\n")
+    os.chmod(file.name, 0o644)
+    right = ["Authorization: Basic dXNlcjp3b3Jk"]
+    body = Body(size=100000)
+    for path, headers, status, seen, end in (
+            ("/login/1", (), 401, 0, "pass"), ("/login/2", right, 200, 100000, "pass"), ("/login/3", right, 403, 100000, "block"),
+            ("/any/1", (), 403, 100000, "block"), ("/any/2", (), 200, 100000, "pass")):
+        got = setup.nginx.upload("1", path, GO + f"end={end}", body, headers=headers)[0]
+        session, = setup.peer.finished(path)
+        check(got == status and body_of(session)[0] == seen, path, "gives", got, "and the peer got", body_of(session))
+    check("" == docker("exec", setup.nginx.name, "sh", "-c", "find /tmp/bodies -type f").stdout, "there is a file")
+    check(setup.nginx.upload("1", "/static/1", GO, body)[0] == 405, "a location that reads no body")
+    check(done(setup.peer.finished("/static/1")[0]) == (0, 0, 405), "done is", setup.peer.finished("/static/1")[0][-1])
+    setup.finish_with(passed=4, blocked=2)
+
+def a_named_location_gets_the_body_again():
+    setup = Setup(configuration(more=f"""
+        location /memory/ {{ {RUST} client_body_buffer_size 1m; proxy_pass http://127.0.0.1:1; error_page 502 = @again; }}
+        location /file/ {{ {RUST} proxy_pass http://127.0.0.1:1; error_page 502 = @again; }}
+        location /only-file/ {{ {RUST} client_body_in_file_only clean; proxy_pass http://127.0.0.1:1; error_page 502 = @again; }}
+        location /unread/ {{ {RUST} empty_gif; error_page 405 = @again; }}
+        location /dropped/ {{ {RUST} empty_gif; post_action @again; }}
+        location @again {{ {RUST} rewrite ^ /again$uri break; {BEHIND} }}"""))
+    count = blocked = 0
+    for protocol in PROTOCOLS:
+        for name, size in ("memory", 10), ("memory", 300000), ("file", 300000), ("only-file", 10):
+            body = Body(size=size, end=b"end")
+            path = f"/{name}/{protocol}/{size}"
+            status = setup.nginx.upload(protocol, path, GO, body)[0]
+            first, second = setup.peer.finished(path, 2)
+            check(status == 200 and behind_got("/again" + path) == [(body.length, 1, body.crc())],
+                  path, "gives", status, behind_got("/again" + path))
+            check([s[0].fields["flags"] for s in (first, second)] == ["2", "3"], "the flags are", first[0], second[0])
+            check(body_of(first) == body_of(second) == (body.length, body.crc()), path, body_of(first), body_of(second))
+            check(done(first) == (ENDED, 1, 0) and done(second) == (ENDED | FURTHER, 1, 200), done(first), done(second))
+            messages = setup.peer.messages()
+            check(messages.index(first[-1]) < messages.index(second[0]), "the second session begins before the end of the first")
+            count += 2
+    # The verdict of the second pass counts too
+    status = setup.nginx.upload("1", "/file/blocked", GO + "later=300; early=block; at=400000", Body(size=300000))[0]
+    check(status == 200, "the status is", status)
+    count += 2
+    # A body that the first location has not read comes in the second pass
+    for protocol in PROTOCOLS:
+        path = f"/unread/{protocol}"
+        status = setup.nginx.upload(protocol, path, GO, Body(b"x"))[0]
+        first, second = setup.peer.finished(path, 2)
+        check(status == 200 and behind_got("/again" + path) == [(1, 1, crc(b"x"))], path, "gives", status)
+        check((body_of(first)[0], body_of(second)[0], second[0].fields["flags"]) == (0, 1, "3"), "the sessions are", first, second)
+        count += 2
+    # A body that nginx has dropped does not come again, and the second pass has none
+    for i, (protocol, with_length) in enumerate((p, w) for p in PROTOCOLS if p != "3" for w in (True, False)):
+        path = f"/dropped/{i}"
+        status = setup.nginx.upload(protocol, path, GO, Body(b"x"), method="GET", with_length=with_length)[0]
+        first, second = setup.peer.finished(path, 2)
+        check(status == 200 and second[0].fields["flags"] == "1" and END in kinds(second), path, "gives", status, second)
+        count += 2
+    setup.finish_with(passed=count)
+
+def the_path_is_the_one_of_the_client():
+    setup = Setup(configuration(more=f"""
+        location /old/ {{ {RUST} rewrite ^ /new break; {BEHIND} }}
+        location /moved/ {{ rewrite ^ /old/x last; }}"""))
+    for raw, path in (("/x/../old//a%20b?q=1", "/old/a%20b"), ("/moved/%41", "/moved/A"), ("/plain/%41", "/plain/A")):
+        check(setup.nginx.request(raw, "head=pass")[0] == 200, "it does not pass")
+        session, = setup.peer.finished(raw.split("?")[0].replace("%", "%25"))
+        check(session[0].fields["parsed_uri"] == path, "the path is", session[0].fields["parsed_uri"])
+    setup.finish_with(passed=3)
+
+def a_slow_agent_does_not_meet_the_time_of_the_client():
+    setup = Setup(bodies(http="client_body_timeout 1s;"))
+    asked = [(protocol, f"/{mode}/time/{protocol}/{mode}", GO + "later=2000", Body(size=100000))
+             for protocol in PROTOCOLS for mode in ("on", "off")]
+    answers = together(setup.nginx.upload, asked)
+    check([a[0] for a in answers] == [200] * len(asked), "the statuses are", [a[0] for a in answers])
+    setup.finish_with(passed=len(asked))
+
+def the_ring_is_full_for_a_while():
+    setup = Setup(bodies(http="proxy_request_buffering off;"))
+    body = Body(size=30 << 20)
+    asked = [("1", f"/{mode}/full/{i}", GO + "rest=1000; at=5000000", body)
+             for i, mode in enumerate(("on", "off", "on"))]
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        large = pool.submit(together, setup.nginx.upload, asked)
+        until(10, "the first one rests", lambda: any(body_of(s)[0] >= 5000000 for s in setup.peer.sessions("/full/")))
+        small = together(setup.nginx.request, [(f"/small/{i}", "head=block") for i in range(100)])
+        check([a[0] for a in small] == [403] * 100, "the small ones are", [a[0] for a in small])
+        check([a[0] for a in large.result()] == [200] * 3, "the large ones are", [a[0] for a in large.result()])
+    for i in range(3):
+        session, = setup.peer.finished(f"/full/{i}")
+        check(body_of(session) == (body.length, body.crc()) == behind_got(f"/full/{i}")[0][::2], "upload", i, "is not the same")
+    setup.finish_with(passed=3, blocked=100)
+
+def memory_of(nginx, name="VmRSS"):
+    """The memory of the only worker in KiB"""
+    worker, = nginx.workers()
+    return int(re.search(rf"{name}:\s+(\d+) kB", docker("exec", nginx.name, "cat", f"/proc/{worker}/status").stdout)[1])
+
+def a_slow_server_does_not_fill_the_memory():
+    setup = Setup(bodies())
+    check(setup.nginx.upload("1", "/off/warm", GO, Body(size=1000000))[0] == 200, "the first one")
+    before = memory_of(setup.nginx)
+    body = Body(size=200 << 20)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        for i, peer in enumerate((GO, "head=pass")):
+            answer = pool.submit(setup.nginx.upload, "1", f"/off/slowly/{i}", peer, body, seconds=120)
+            most = before
+            while not answer.done():
+                most = max(most, memory_of(setup.nginx))
+                time.sleep(0.2)
+            check(answer.result()[0] == 200 and behind_got(f"/slowly/{i}") == [(body.length, 1, body.crc())], "the server got it wrong")
+            # AddressSanitizer keeps memory that is free
+            check(IS_ASAN or most - before < 32 * 1024, "the memory grew by", most - before, "KiB")
+    setup.finish_with(passed=3)
+
+def the_agent_goes_in_the_middle_of_a_body():
+    for down, status in ("pass", 200), ("block", 503):
+        setup = Setup(bodies(location=RUST, http=f"waf_agent_down {down};"))
+        for protocol in PROTOCOLS:
+            for mode in "on", "off":
+                path = f"/gone/{down}/{protocol}/{mode}"
+                body = Body(size=3 << 20, pieces=3, pause=0.2)
+                got = setup.nginx.upload(protocol, f"/{mode}{path}", GO + "clear=100000; leave=2000000", body)[0]
+                check(got == status, path, "gives", got)
+                if down == "pass":
+                    check(behind_got(path) == [(body.length, 1, body.crc())], "the server got", behind_got(path))
+                else:
+                    check(not behind_saw(path) or behind_got(path)[0][1] == 0, "a request without a verdict is complete")
+                until(10, "it connects again", lambda: setup.nginx.request("/x", "head=block")[0] == 403)
+        counters = setup.finish()
+        check(counters["down_lost"] == 2 * len(PROTOCOLS), "the counters are", counters)
+        setup.remove()
+
+def upload_all(setup, uploads, threads):
+    """Each upload has a name, a protocol, a mode, what the peer does, a body and options"""
+    def one(name, protocol, mode, peer, body, **options):
+        path = f"/{name}/{protocol}/{mode}/{int(options.get('with_length', True))}"
+        status = setup.nginx.upload(protocol, f"/{mode}{path}", GO + peer, body, **options)[0]
+        check(status == 200, path, "gives", status)
+        check(behind_got(path) == [(body.length, 1, body.crc())], path, "is at the server", behind_got(path), "and not", body.length)
+    together(lambda upload: one(*upload[:5], **upload[5]), [(upload,) for upload in uploads], threads)
+
+def uploads_arrive_unchanged():
+    setup = Setup(bodies(timeout="1s"))
+    options = {"headers": FORM, "seconds": 240}
+    each = [(protocol, mode) for protocol in PROTOCOLS for mode in ("on", "off")]
+    # 3 MiB over 3 minutes, beside all others
+    slow = [("slow", *place, "", multipart(3 << 20, pieces=180, pause=1), options) for place in each]
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        slow = pool.submit(upload_all, setup, slow, len(slow))
+        upload_all(setup, [("photo", *place, "", multipart(20 << 20), options) for place in each], 2)
+        upload_all(setup, [("photo", *place, "", multipart(20 << 20), {**options, "with_length": False}) for place in each], 2)
+        upload_all(setup, [(f"part{i}", *place, "early=pass; at=65536", Body(size=10 << 20), {"method": "PUT"})
+                           for place in each for i in range(50)], 6)
+        slow.result()
+    setup.finish_with(passed=len(each) * 53)
+
+def large_uploads_arrive_unchanged():
+    options = {"headers": FORM, "seconds": 500}
+    for protocol in PROTOCOLS:
+        for mode in "on", "off":
+            for name, peer, body, more in (("video", "", multipart(1 << 30), options),
+                                           ("put", "early=pass; at=65536", Body(size=1 << 30), {"method": "PUT", "seconds": 500})):
+                setup = Setup(bodies(), options=["--tmpfs", "/tmp:size=2g"], memory="2g")
+                seconds, _ = timed(upload_all, setup, [(f"{name}-large", protocol, mode, peer, body, more)], 1)
+                print(f"  {name} over HTTP/{protocol}, buffering {mode}: {seconds:.1f} s", flush=True)
+                setup.finish_with(passed=1)
+                setup.remove()
+
+def measure_uploads():
+    """1 GiB with and without the module. DELAY in the environment is a time in ms for each packet on the line of HTTP/2"""
+    print("  protocol buffering body       MiB/s without, with; highest memory of the worker in MiB without, with")
+    for protocol, delay in [("1", 0), ("2", 0), ("2", 30)]:
+        size = 1 << (28 if delay else 30)
+        for mode in "on", "off":
+            for name, peer, body in ("put", "early=pass; at=65536", Body(size=size)), ("multipart", "", multipart(size)):
+                results = []
+                for engine in "cp-nano-nginx-attachment off;", RUST:
+                    setup = Setup(bodies().replace(RUST, engine), options=["--tmpfs", "/tmp:size=2g", "--cap-add", "NET_ADMIN"],
+                                  memory="2g")
+                    url, same = setup.nginx.curl_target(protocol)
+                    if delay:
+                        docker("run", "--rm", "--label", LABEL, "--memory", "64m", "--cap-add", "NET_ADMIN", "--network",
+                               f"container:{setup.nginx.name}", TC_IMAGE, "tc", "qdisc", "add", "dev", "lo", "root", "netem",
+                               "delay", f"{delay // 2}ms", "limit", "100000")
+                    speeds = []
+                    for i in range(3):
+                        command = shlex.join(["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code} %{speed_upload}", *same,
+                                              "-H", f"X-Peer: {GO}{peer}", "-H", f"Content-Length: {body.length}", "-T", "-",
+                                              f"{url}/{mode}/measure/{i}"])
+                        out = docker("exec", setup.nginx.curl_container, "sh", "-c", f"{body.shell()} | {command}", timeout=600).stdout
+                        check(out.startswith("200 "), "curl gives", out)
+                        speeds.append(float(out.split()[1]) / (1 << 20))
+                    results.append((sorted(speeds)[1], memory_of(setup.nginx, "VmHWM") / 1024))
+                    setup.remove()
+                print(f"  HTTP/{protocol} {delay:2} ms {mode:3} {name:9} {results[0][0]:6.0f} {results[1][0]:6.0f} "
+                      f"({100 * results[1][0] / results[0][0]:.0f} %)   {results[0][1]:.0f} {results[1][1]:.0f}", flush=True)
+
 CASES = [
     wrong_directives_are_refused, the_messages_have_their_fields, a_blocked_head_needs_no_body, each_form_over_each_protocol,
     a_request_without_a_body_takes_either_step, the_agent_is_not_there, a_silent_agent_costs_the_time_once,
@@ -918,8 +1463,17 @@ CASES = [
     an_old_worker_gives_its_place_back, a_client_that_leaves_frees_everything,
     an_answer_that_is_not_valid_ends_the_connection, many_verdicts_at_once, an_old_agent_is_logged_once,
     rust_sites_need_no_cpp_agent, without_the_engine_nothing_is_opened, the_numbers_add_up,
+    a_body_waits_for_its_verdict, the_end_of_a_stream_can_come_on_its_own, a_field_after_a_file_is_examined,
+    only_cleared_bytes_go_on, a_blocked_body_ends_the_connection_to_the_server,
+    a_block_after_the_answer_of_the_server_sends_no_second_header, the_next_request_is_read_from_its_start,
+    an_early_pass_sends_nothing_more, an_early_answer_of_the_server_passes, streams_are_not_held_back,
+    a_refused_login_reads_no_body, a_named_location_gets_the_body_again, the_path_is_the_one_of_the_client,
+    a_slow_agent_does_not_meet_the_time_of_the_client, the_ring_is_full_for_a_while,
+    a_slow_server_does_not_fill_the_memory, the_agent_goes_in_the_middle_of_a_body, uploads_arrive_unchanged,
 ]
-unknown = set(WANTED) - {case.__name__ for case in CASES}
+# These need much memory or much time, so they only run by their names
+ON_REQUEST = [large_uploads_arrive_unchanged, measure_uploads]
+unknown = set(WANTED) - {case.__name__ for case in CASES + ON_REQUEST}
 if unknown:
     sys.exit(f"there is no case {unknown}")
 
@@ -929,8 +1483,8 @@ behind = Container("behind", NGINX_IMAGE, "-v", f"{DIR}/behind:/behind:ro", "--n
 until(30, "the server behind starts", lambda: "ready" in behind.read())
 
 failures = []
-for case in CASES:
-    if WANTED and case.__name__ not in WANTED:
+for case in CASES + ON_REQUEST:
+    if case.__name__ not in WANTED and (WANTED or case in ON_REQUEST):
         continue
     begin = time.monotonic()
     try:

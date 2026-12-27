@@ -4,8 +4,7 @@
 /// Everything here runs in the event loop of the worker. A verdict arrives in an event of the connection to oas-agent.
 /// It is only stored there, and an event of the request itself goes on with the request.
 #include "ngx_cp_decider.h"
-
-#include <ngx_event.h>
+#include "ngx_cp_decider_internal.h"
 
 #include <errno.h>
 #include <stddef.h>
@@ -15,11 +14,9 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#include "ngx_cp_decider_answer.h"
 #include "ngx_cp_decider_message.h"
 #include "ngx_cp_decider_ring.h"
 #include "ngx_cp_observer.h"
-#include "ngx_cp_observer_ring.h"
 #include "ngx_http_cp_attachment_module.h"
 
 #define KIND_COUNTERS 0x8006
@@ -38,6 +35,8 @@
 #define MAX_DONES 4096
 #define MAX_DESCRIPTORS 4
 #define ROOM_MSEC 2
+#define MAX_BODY_SEGMENTS 248 ///< Pieces of bodies fill only half of the ring, so heads and ends always find room.
+#define MAX_PIECES 8 ///< In one turn, so that others have theirs.
 #define COUNTERS_MSEC 5000
 #define FIRST_PAUSE_MSEC 100
 #define LAST_PAUSE_MSEC 1000
@@ -48,44 +47,6 @@
 typedef enum {
     SESSIONS, PASSED, BLOCKED, DOWN_CONNECT, DOWN_LOST, DOWN_FULL, DOWN_TIMEOUT, REFUSED_LENGTH, ABORTED, OPEN, COUNTERS
 } Counter;
-
-/// From STATE_PASS on, a state is final.
-typedef enum {
-    STATE_CONNECTING, ///< Waits for the connection, or for room in the ring.
-    STATE_HEAD, ///< The head is in the ring.
-    STATE_END, ///< oas-agent has said "go on", and the whole request is in the ring.
-    STATE_PASS,
-    STATE_BLOCK,
-    STATE_DOWN, ///< There is no verdict: waf_agent_down counts.
-    STATE_REFUSED ///< The module itself refuses the request.
-} State;
-
-/// What belongs to a main request, in its memory. A request has one of it, and a new session for each pass.
-typedef struct {
-    ngx_rbtree_node_t node; ///< In the tree of sessions, with the number of the session as key.
-    ngx_queue_t queue; ///< In the queue of requests that wait for the connection or for room.
-    ngx_event_t wake;
-    ngx_event_t timer;
-    ngx_http_request_t *request;
-    State state;
-    uint32_t session; ///< The number of the session, once it is listed.
-    ngx_uint_t segments; ///< What the head takes in the ring.
-    ngx_uint_t messages; ///< How many messages had come when the timer began.
-    uint64_t sent; ///< Bytes of the body that are in the ring.
-    uint64_t cleared; ///< Bytes of the body that can go on.
-    unsigned active:1; ///< The pass has begun, and no other engine has taken over.
-    unsigned listed:1; ///< In the tree. The start was written, and the end of the session was not.
-    unsigned queued:1; ///< In the queue.
-    unsigned no_room:1; ///< It has found the ring full.
-    unsigned went_on:1; ///< oas-agent has said "go on".
-    unsigned waits:1; ///< The request is woken when there is a verdict.
-    unsigned decided:1; ///< This pass goes on, and the access phase calls the handler once more.
-    unsigned further:1; ///< A pass after an internal redirect.
-    unsigned has_body:1;
-    unsigned answer_due:1; ///< The next response header is replaced by the answer.
-    unsigned is_answer:1; ///< The response header is the one of the answer.
-    DeciderAnswer answer;
-} Decision;
 
 typedef enum { PEER_AWAY, PEER_GREETING, PEER_READY } PeerState;
 
@@ -116,12 +77,14 @@ static ngx_connection_t no_connection; ///< Own events have this one, with the d
 static ngx_event_t attempt_timer; ///< The end of an attempt, or the time for the next one.
 static ngx_event_t room_timer;
 static ngx_event_t counters_timer;
+static ngx_event_t turn; ///< Writes what waits for room, if there can be some at once.
 static ngx_event_t notice; ///< Wakes oas-agent once for all messages of a round.
 static ngx_event_t leaving; ///< The worker ends and nobody waits any more.
 
 static ngx_rbtree_t sessions;
 static ngx_rbtree_node_t no_session;
-static ngx_queue_t waiting;
+static ngx_queue_t waiting; ///< Requests whose head is not written.
+static ngx_queue_t bodies; ///< Requests with something of the body that is not written. Each has its turn.
 static ngx_uint_t undecided; ///< Requests without a verdict.
 static uint32_t last_session;
 
@@ -131,8 +94,8 @@ static uint64_t written_counters[COUNTERS]; ///< The counters as they were writt
 static void connect_to_agent(void);
 static void end_connection(const char *reason);
 
-static ngx_flag_t
-is_final(const Decision *d)
+ngx_flag_t
+ngx_cp_decider_is_final(const Decision *d)
 {
     return d->state >= STATE_PASS;
 }
@@ -170,7 +133,7 @@ decide(Decision *d, State state, Counter counter)
         ngx_queue_remove(&d->queue);
         d->queued = 0;
     }
-    if (d->waits) {
+    if (d->waits || ngx_cp_decider_body_waits(d)) {
         ngx_post_event(&d->wake, &ngx_posted_events);
     }
 
@@ -207,7 +170,7 @@ take_verdict(uint32_t session, const DeciderVerdict *verdict)
     Decision *d = find_session(session);
 
     peer.messages++;
-    if (d == NULL || is_final(d)) return 1;
+    if (d == NULL || ngx_cp_decider_is_final(d)) return 1;
 
     if (verdict->verdict == DECIDER_PASS) {
         decide(d, STATE_PASS, PASSED);
@@ -221,14 +184,26 @@ take_verdict(uint32_t session, const DeciderVerdict *verdict)
     if (verdict->step == DECIDER_STEP_CLEARED) {
         if (!d->went_on || verdict->cleared < d->cleared || verdict->cleared > d->sent) return 0;
         d->cleared = verdict->cleared;
+        // The time runs if so much is not cleared that nginx has stopped reading
+        if (d->state == STATE_BODY && !d->queued && d->timer.timer_set) {
+            if (ngx_cp_decider_body_is_full(d)) ngx_cp_decider_start_timer(d); else ngx_del_timer(&d->timer);
+        }
+        if (ngx_cp_decider_body_waits(d)) {
+            ngx_post_event(&d->wake, &ngx_posted_events);
+        }
         return 1;
     }
 
     if (d->went_on) return 0;
     d->went_on = 1;
-    d->state = STATE_END;
-    // The next part sends the body. Until then, a body that needs a verdict does not pass.
-    if (d->has_body) refuse(d, NGX_HTTP_SERVICE_UNAVAILABLE, BLOCKED);
+    d->state = d->has_body ? STATE_BODY : STATE_END;
+    if (!d->has_body) return 1;
+    if (d->timer.timer_set) ngx_del_timer(&d->timer);
+    if (d->body.mode == BODY_KEPT) {
+        ngx_cp_decider_queue_body(d);
+    } else {
+        ngx_post_event(&d->wake, &ngx_posted_events);
+    }
     return 1;
 }
 
@@ -255,10 +230,18 @@ read_verdicts(void)
     return NGX_AGAIN;
 }
 
+void
+ngx_cp_decider_read_now(void)
+{
+    if (peer.state == PEER_READY && read_verdicts() == NGX_AGAIN) {
+        ngx_post_event(peer.connection->read, &ngx_posted_next_events);
+    }
+}
+
 // ---------------------------------------------------------------- messages
 
-static void
-start_timer(Decision *d)
+void
+ngx_cp_decider_start_timer(Decision *d)
 {
     d->messages = peer.messages;
     // nginx leaves a timer that is set as it is if the new time is less than 300 ms away
@@ -279,7 +262,7 @@ send_head(Decision *d)
         return NGX_ERROR;
     }
     if (d->segments + SPARE_SEGMENTS > (ngx_uint_t)(OBSERVER_SEGMENTS - 1 - in_use)) {
-        if (!d->no_room) start_timer(d);
+        if (!d->no_room) ngx_cp_decider_start_timer(d);
         d->no_room = 1;
         return NGX_AGAIN;
     }
@@ -300,8 +283,9 @@ send_head(Decision *d)
     d->node.key = last_session;
     ngx_rbtree_insert(&sessions, &d->node);
     d->listed = 1;
+    d->ended = !d->has_body;
     d->state = STATE_HEAD;
-    start_timer(d);
+    ngx_cp_decider_start_timer(d);
     return NGX_OK;
 }
 
@@ -334,7 +318,82 @@ write_dones(void)
     return OBSERVER_WRITTEN;
 }
 
-/// @brief Writes what waits for room or for the connection, in its order, as far as there is room.
+void
+ngx_cp_decider_queue_body(Decision *d)
+{
+    if (d->queued || !ngx_cp_decider_body_is_left(d)) return;
+    ngx_queue_insert_tail(&bodies, &d->queue);
+    d->queued = 1;
+    ngx_cp_decider_start_timer(d);
+    if (!room_timer.timer_set) {
+        ngx_post_event(&turn, &ngx_posted_events);
+    }
+}
+
+ngx_int_t
+ngx_cp_decider_write_piece(const char *const *parts, const uint16_t *sizes, uint8_t count)
+{
+    int in_use = decider_ring_in_use(&peer.to_agent);
+
+    if (in_use > MAX_BODY_SEGMENTS || !ngx_queue_empty(&bodies)) return NGX_DECLINED;
+    switch (in_use < 0 ? OBSERVER_BROKEN : observer_ring_write(&peer.to_agent, parts, sizes, count)) {
+        case OBSERVER_WRITTEN: {
+            ngx_post_event(&notice, &ngx_posted_events);
+            return NGX_OK;
+        }
+        case OBSERVER_BROKEN: {
+            end_connection(BROKEN_REASON);
+            return NGX_DECLINED;
+        }
+        default: return NGX_DECLINED;
+    }
+}
+
+/// @brief Writes one message for each body that waits, over and over.
+/// @returns NGX_OK if none is left or another turn follows, NGX_AGAIN if there is no room, or NGX_ERROR if the connection
+/// has ended.
+static ngx_int_t
+write_bodies(void)
+{
+    ngx_uint_t i;
+
+    for (i = 0; !ngx_queue_empty(&bodies); i++) {
+        Decision *d = ngx_queue_data(ngx_queue_head(&bodies), Decision, queue);
+        int in_use = decider_ring_in_use(&peer.to_agent);
+        ObserverResult result = OBSERVER_BROKEN;
+
+        if (i == MAX_PIECES) {
+            ngx_post_event(&turn, &ngx_posted_next_events);
+            return NGX_OK;
+        }
+        if (in_use >= 0) result = ngx_cp_decider_body_write(d, &peer.to_agent, in_use <= MAX_BODY_SEGMENTS);
+        if (result == OBSERVER_FULL) return NGX_AGAIN;
+        if (result == OBSERVER_BROKEN) {
+            end_connection(BROKEN_REASON);
+            return NGX_ERROR;
+        }
+        if (result != OBSERVER_WRITTEN) {
+            // Without the bytes there is no verdict
+            decide(d, STATE_DOWN, DOWN_LOST);
+            continue;
+        }
+        ngx_post_event(&notice, &ngx_posted_events);
+
+        ngx_queue_remove(&d->queue);
+        d->queued = ngx_cp_decider_body_is_left(d);
+        if (d->queued) {
+            ngx_queue_insert_tail(&bodies, &d->queue);
+        }
+        if (d->queued || d->state == STATE_END || ngx_cp_decider_body_is_full(d)) {
+            ngx_cp_decider_start_timer(d);
+        } else if (d->timer.timer_set) {
+            ngx_del_timer(&d->timer);
+        }
+    }
+    return NGX_OK;
+}
+
+/// @brief Writes what waits for room or for the connection, in its order, as far as there is room. Heads go before bodies.
 static void
 write_waiting(void)
 {
@@ -347,7 +406,11 @@ write_waiting(void)
     while (result == OBSERVER_WRITTEN) {
         ngx_int_t sent;
 
-        if (ngx_queue_empty(&waiting)) return;
+        if (ngx_queue_empty(&waiting)) {
+            sent = write_bodies();
+            if (sent == NGX_AGAIN) break;
+            return;
+        }
         sent = send_head(ngx_queue_data(ngx_queue_head(&waiting), Decision, queue));
         if (sent == NGX_ERROR) return;
         if (sent == NGX_AGAIN) break;
@@ -373,8 +436,8 @@ send_done(const Decision *d, ngx_uint_t status)
 
     if (d->state == STATE_PASS) verdict = DECIDER_PASS;
     if (d->state == STATE_BLOCK) verdict = DECIDER_BLOCK;
-    if (d->state == STATE_REFUSED) flags |= DONE_LOST;
-    if (!d->has_body) flags |= DONE_ENDED;
+    if (d->state == STATE_DOWN && d->sent < d->body.arrived) flags |= DONE_LOST;
+    if (d->ended) flags |= DONE_ENDED;
     if (d->further) flags |= DONE_FURTHER;
     observer_done_record(record, d->session, flags, verdict, (uint16_t)status);
 
@@ -577,6 +640,7 @@ handle_agent(ngx_event_t *event)
         }
     }
     if (number != peer.number || peer.state == PEER_AWAY) return;
+    c->read->ready = 0; // everything was read, so also the methods other than epoll keep the event
     if (ngx_handle_read_event(c->read, 0) != NGX_OK) end_connection("its events do not work");
 }
 
@@ -666,6 +730,7 @@ end_connection(const char *reason)
     stop_event(&attempt_timer);
     stop_event(&room_timer);
     stop_event(&counters_timer);
+    stop_event(&turn);
     stop_event(&notice);
 
     while (sessions.root != &no_session) {
@@ -673,7 +738,7 @@ end_connection(const char *reason)
         ngx_rbtree_delete(&sessions, node);
         d = (Decision *)(void *)((char *)node - offsetof(Decision, node));
         d->listed = 0;
-        if (!is_final(d)) decide(d, STATE_DOWN, DOWN_LOST);
+        if (!ngx_cp_decider_is_final(d)) decide(d, STATE_DOWN, DOWN_LOST);
     }
     while (!ngx_queue_empty(&waiting)) {
         d = ngx_queue_data(ngx_queue_head(&waiting), Decision, queue);
@@ -698,9 +763,11 @@ ngx_cp_decider_init_worker(ngx_cycle_t *cycle)
     no_connection.fd = (ngx_socket_t)-1;
     ngx_rbtree_init(&sessions, &no_session, ngx_rbtree_insert_value);
     ngx_queue_init(&waiting);
+    ngx_queue_init(&bodies);
     prepare_event(&attempt_timer, handle_attempt_timer, 1);
     prepare_event(&room_timer, handle_room_timer, 1);
     prepare_event(&counters_timer, handle_counters_timer, 1);
+    prepare_event(&turn, handle_room_timer, 0);
     prepare_event(&notice, handle_notice, 0);
     prepare_event(&leaving, handle_leaving, 0);
     plan_attempt();
@@ -722,14 +789,20 @@ static void
 handle_step_timer(ngx_event_t *event)
 {
     Decision *d = (Decision *)(void *)((char *)event - offsetof(Decision, timer));
-    ngx_int_t result = peer.state == PEER_READY ? read_verdicts() : NGX_OK;
+    State state = d->state;
+    uint64_t cleared = d->cleared;
 
-    if (result == NGX_AGAIN) {
-        ngx_post_event(peer.connection->read, &ngx_posted_next_events);
+    ngx_cp_decider_read_now();
+    if (ngx_cp_decider_is_final(d)) return;
+    if (d->state != state || d->cleared != cleared) {
+        // The next step has begun
+        if (d->queued || d->state == STATE_END || ngx_cp_decider_body_is_full(d)) ngx_cp_decider_start_timer(d);
+        return;
     }
-    if (is_final(d)) return;
     if (d->state == STATE_CONNECTING) {
         decide(d, STATE_DOWN, d->no_room ? DOWN_FULL : DOWN_CONNECT);
+    } else if (d->queued) {
+        decide(d, STATE_DOWN, DOWN_FULL);
     } else {
         decide(d, STATE_DOWN, DOWN_TIMEOUT);
     }
@@ -745,22 +818,35 @@ handle_wake(ngx_event_t *event)
     ngx_http_request_t *r = d->request;
     ngx_connection_t *c = r->connection;
 
-    // An event of the client can have been faster
-    if (!d->waits) return;
+    // An event of the client can have been faster. A pass after the answer waits as well, but it reads no body.
+    if (!d->waits && (!ngx_cp_decider_body_waits(d) || r->done)) return;
     ngx_http_set_log_request(c->log, r);
-    r->write_event_handler(r);
+    if (d->waits) r->write_event_handler(r); else r->read_event_handler(r);
     // The request can be gone here
     ngx_http_run_posted_requests(c);
 }
 
-/// @brief Ends the pass and its session.
+/// @brief The whole body is there, or as much as can wait. The client has nothing to do until there is a verdict.
 static void
-end_pass(Decision *d, ngx_uint_t status)
+handle_still(ngx_event_t *event)
+{
+    Decision *d = (Decision *)(void *)((char *)event - offsetof(Decision, still));
+    ngx_event_t *read = d->request->connection->read;
+
+    if (!ngx_cp_decider_is_final(d) && read->timer_set) ngx_del_timer(read);
+}
+
+/// @brief Ends the pass and its session. Without a verdict, it counts as passed if the head has passed and the request had
+/// an answer, for example one that needs no body.
+static void
+end_pass(Decision *d, ngx_uint_t status, ngx_flag_t is_answered)
 {
     d->active = 0;
     d->waits = 0;
-    if (!is_final(d)) decide(d, STATE_DOWN, ABORTED);
+    d->body.is_reading = 0;
+    if (!ngx_cp_decider_is_final(d)) decide(d, STATE_DOWN, d->went_on && is_answered ? PASSED : ABORTED);
     stop_event(&d->wake);
+    stop_event(&d->still);
     if (!d->listed) return;
     ngx_rbtree_delete(&sessions, &d->node);
     d->listed = 0;
@@ -774,12 +860,11 @@ handle_cleanup(void *data)
     Decision *d = data;
     ngx_http_request_t *r = d->request;
 
-    if (d->active) end_pass(d, r->err_status ? r->err_status : r->headers_out.status);
+    if (d->active) end_pass(d, r->err_status ? r->err_status : r->headers_out.status, r->header_sent);
 }
 
-/// @brief Finds what belongs to a main request. An internal redirect clears the contexts of the modules, but not this.
-static Decision *
-find_decision(ngx_http_request_t *r)
+Decision *
+ngx_cp_decider_find(ngx_http_request_t *r)
 {
     ngx_pool_cleanup_t *cleanup;
 
@@ -793,7 +878,7 @@ find_decision(ngx_http_request_t *r)
 ngx_flag_t
 ngx_cp_decider_owns(ngx_http_request_t *r)
 {
-    Decision *d = find_decision(r->main);
+    Decision *d = ngx_cp_decider_find(r->main);
 
     return d != NULL && d->active;
 }
@@ -801,27 +886,9 @@ ngx_cp_decider_owns(ngx_http_request_t *r)
 void
 ngx_cp_decider_release(ngx_http_request_t *r)
 {
-    Decision *d = find_decision(r);
+    Decision *d = ngx_cp_decider_find(r);
 
-    if (d != NULL && d->active) end_pass(d, r->err_status);
-}
-
-/// @brief Checks if the client has announced a body. Without one, nginx never sets the rest in r->request_body.
-static ngx_flag_t
-is_body_announced(const ngx_http_request_t *r)
-{
-    return r->headers_in.chunked || r->headers_in.content_length_n > 0;
-}
-
-/// @brief Checks if a body follows, or is still there after an internal redirect.
-static ngx_flag_t
-has_body(const ngx_http_request_t *r)
-{
-    if (r->discard_body || !is_body_announced(r)) return 0;
-#if (NGX_HTTP_V2)
-    if (r->stream != NULL && r->stream->skip_data) return 0; // the mark of HTTP/2 for a body that is dropped
-#endif
-    return r->request_body == NULL || r->request_body->bufs != NULL || r->request_body->rest != 0;
+    if (d != NULL && d->active) end_pass(d, r->err_status, 1);
 }
 
 /// @brief Gives the status for a request with a URI or a header that is too long to be examined, or 0.
@@ -853,9 +920,9 @@ begin_pass(Decision *d)
     d->segments = 0;
     d->sent = d->cleared = 0;
     d->active = 1;
-    d->no_room = d->went_on = d->waits = d->decided = d->answer_due = d->is_answer = 0;
+    d->no_room = d->went_on = d->ended = d->waits = d->decided = d->answer_due = d->is_answer = 0;
     d->further = r->internal;
-    d->has_body = has_body(r);
+    d->has_body = ngx_cp_decider_body_begin(d);
     counters[SESSIONS]++;
     counters[OPEN]++;
     undecided++;
@@ -876,30 +943,34 @@ begin_pass(Decision *d)
         decide(d, STATE_DOWN, DOWN_CONNECT);
         return;
     }
+    d->no_room = peer.state == PEER_READY && (peer.done_count > 0 || !ngx_queue_empty(&waiting));
     ngx_queue_insert_tail(&waiting, &d->queue);
     d->queued = 1;
-    start_timer(d);
-    if (peer.state != PEER_READY) return;
-    if (room_timer.timer_set) {
-        d->no_room = 1;
-    } else {
-        write_waiting();
-    }
+    ngx_cp_decider_start_timer(d);
+    if (peer.state == PEER_READY && !d->no_room) write_waiting();
 }
 
-/// @brief Checks if a decision lets the request go on.
-static ngx_flag_t
-is_passing(ngx_http_request_t *r, const Decision *d)
+ngx_flag_t
+ngx_cp_decider_is_passing(ngx_http_request_t *r, const Decision *d)
 {
     ngx_cp_attachment_conf_t *conf = ngx_http_get_module_loc_conf(r, ngx_http_cp_attachment_module);
 
     return d->state == STATE_PASS || (d->state == STATE_DOWN && conf->agent_down == NGX_CP_AGENT_DOWN_PASS);
 }
 
-/// @brief Ends the request with its answer, which the filter of the response header makes. Nothing of the request can be
-/// used after it.
-static void
-send_answer(ngx_http_request_t *r, Decision *d)
+/// @brief Checks if bytes of the client are left that belong to the body, or are behind it in the buffer of the body. nginx
+/// moves these to the next request only if it finishes the body.
+static ngx_flag_t
+is_body_open(const ngx_http_request_t *r)
+{
+    const ngx_http_request_body_t *rb = r->request_body;
+
+    if (rb == NULL || (!r->headers_in.chunked && r->headers_in.content_length_n <= 0)) return 0;
+    return rb->rest != 0 || r->reading_body || (!rb->last_saved && rb->buf != NULL && rb->buf->pos != rb->buf->last);
+}
+
+void
+ngx_cp_decider_prepare_answer(ngx_http_request_t *r, Decision *d)
 {
     if (d->state == STATE_DOWN) {
         ngx_memzero(&d->answer, sizeof(d->answer));
@@ -907,10 +978,18 @@ send_answer(ngx_http_request_t *r, Decision *d)
     }
     d->answer_due = 1;
     r->error_page = 1; // so nginx does not look for another page
-    if (r->request_body != NULL && is_body_announced(r) && (r->request_body->rest != 0 || r->reading_body)) {
+    if (is_body_open(r)) {
         r->keepalive = 0;
         r->lingering_close = 1;
     }
+}
+
+/// @brief Ends the request with its answer, which the filter of the response header makes. Nothing of the request can be
+/// used after it.
+static void
+send_answer(ngx_http_request_t *r, Decision *d)
+{
+    ngx_cp_decider_prepare_answer(r, d);
     ngx_http_finalize_request(r, NGX_HTTP_FORBIDDEN);
 }
 
@@ -930,15 +1009,17 @@ is_cancelled(const ngx_http_request_t *r)
 static void
 wait_for_head(ngx_http_request_t *r)
 {
-    Decision *d = find_decision(r);
+    Decision *d = ngx_cp_decider_find(r);
 
     if (!r->post_action && is_cancelled(r)) {
         ngx_http_finalize_request(r, NGX_HTTP_CLIENT_CLOSED_REQUEST);
         return;
     }
-    if (d == NULL || !is_final(d)) return;
+    if (d == NULL) return;
+    // A body that is not read yet follows after the access phase
+    if (!ngx_cp_decider_is_final(d) && (d->state != STATE_BODY || d->body.mode == BODY_KEPT)) return;
     d->waits = 0;
-    if (!is_passing(r, d)) {
+    if (ngx_cp_decider_is_final(d) && !ngx_cp_decider_is_passing(r, d)) {
         send_answer(r, d);
         return;
     }
@@ -956,7 +1037,7 @@ ngx_int_t
 ngx_cp_decider_handler(ngx_http_request_t *r)
 {
     ngx_event_t *read = r->connection->read;
-    Decision *d = find_decision(r);
+    Decision *d = ngx_cp_decider_find(r);
     ngx_pool_cleanup_t *cleanup;
 
     if (d != NULL && d->active && d->decided) {
@@ -970,14 +1051,15 @@ ngx_cp_decider_handler(ngx_http_request_t *r)
         ngx_memzero(d, sizeof(*d));
         d->request = r;
         prepare_event(&d->wake, handle_wake, 0);
+        prepare_event(&d->still, handle_still, 0);
         prepare_event(&d->timer, handle_step_timer, 0);
         cleanup->handler = handle_cleanup;
     }
-    if (d->active) end_pass(d, r->err_status);
+    if (d->active) end_pass(d, r->err_status, 1);
     begin_pass(d);
 
-    if (is_final(d)) {
-        if (is_passing(r, d)) return NGX_DECLINED;
+    if (ngx_cp_decider_is_final(d)) {
+        if (ngx_cp_decider_is_passing(r, d)) return NGX_DECLINED;
         send_answer(r, d);
         return NGX_DONE;
     }
@@ -1002,7 +1084,7 @@ ngx_cp_decider_handler(ngx_http_request_t *r)
 ngx_flag_t
 ngx_cp_decider_is_answer(ngx_http_request_t *r)
 {
-    Decision *d = r == r->main ? find_decision(r) : NULL;
+    Decision *d = r == r->main ? ngx_cp_decider_find(r) : NULL;
 
     return d != NULL && d->is_answer;
 }
@@ -1010,7 +1092,7 @@ ngx_cp_decider_is_answer(ngx_http_request_t *r)
 ngx_int_t
 ngx_cp_decider_header_filter(ngx_http_request_t *r)
 {
-    Decision *d = r == r->main ? find_decision(r) : NULL;
+    Decision *d = r == r->main ? ngx_cp_decider_find(r) : NULL;
 
     if (d == NULL || !d->answer_due) return ngx_http_next_response_header_filter(r);
     d->answer_due = 0;
