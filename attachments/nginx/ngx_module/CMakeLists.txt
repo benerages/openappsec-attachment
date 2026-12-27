@@ -34,7 +34,7 @@ add_library(
 	ngx_cp_initializer.c ngx_cp_io.c ngx_cp_static_content.c ngx_cp_custom_response.c ngx_modules.c
 	ngx_cp_compression.c ngx_cp_http_parser.c ngx_cp_failing_state.c ngx_cp_metric.c
 	ngx_cp_observer.c ngx_cp_observer_ring.c ngx_cp_decider.c ngx_cp_decider_answer.c ngx_cp_decider_message.c
-	ngx_cp_decider_page.c ngx_cp_decider_ring.c
+	ngx_cp_decider_page.c ngx_cp_decider_ring.c ngx_cp_decider_body.c
 )
 
 add_dependencies(ngx_module shmem_ipc_2 osrc_nginx_attachment_util osrc_compression_utils)

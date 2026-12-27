@@ -45,6 +45,18 @@ void ngx_cp_decider_release(ngx_http_request_t *r);
 ngx_flag_t ngx_cp_decider_owns(ngx_http_request_t *r);
 
 ///
+/// @brief The filter of the request body. Until there is a verdict, it keeps the end of the body, and without
+/// proxy_request_buffering also the bytes that oas-agent has not cleared.
+/// @param[in] r A main request for that ngx_cp_decider_owns is true.
+/// @param[in] in New buffers, or NULL.
+/// @returns ngx_int_t
+///         - #NGX_OK
+///         - #NGX_HTTP_FORBIDDEN the request ends with the answer of this module, which its header filter makes.
+///         - Another status of an error.
+///
+ngx_int_t ngx_cp_decider_body_filter(ngx_http_request_t *r, ngx_chain_t *in);
+
+///
 /// @brief The filter of the response header. Makes the answer if one of this module is due.
 /// @param[in] r A request for that ngx_cp_decider_owns is true.
 /// @returns What the next filter returns.

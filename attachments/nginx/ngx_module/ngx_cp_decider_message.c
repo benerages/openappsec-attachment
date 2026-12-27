@@ -85,6 +85,29 @@ add_address(Message *message, struct sockaddr *from, socklen_t length, u_char te
     add_number(message, ngx_inet_get_port(from));
 }
 
+/// @brief Gives the path of the client as nginx has decoded and cleaned it, before any rewrite.
+/// @returns NGX_OK or NGX_ERROR.
+static ngx_int_t
+get_path(ngx_http_request_t *r, ngx_str_t *path)
+{
+    ngx_http_core_srv_conf_t *conf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+    ngx_http_request_t copy;
+
+    *path = r->uri.len != 0 ? r->uri : r->unparsed_uri;
+    if (r->valid_unparsed_uri || r->unparsed_uri.len == 0) return NGX_OK;
+
+    // nginx has changed its own path, so its parser reads the address once more. It writes only to the copy.
+    copy = *r;
+    copy.uri_start = r->unparsed_uri.data;
+    copy.uri_end = r->unparsed_uri.data + r->unparsed_uri.len;
+    copy.uri_ext = copy.args_start = NULL;
+    copy.uri.len = r->unparsed_uri.len + 1;
+    copy.uri.data = ngx_pnalloc(r->pool, copy.uri.len);
+    if (copy.uri.data == NULL || ngx_http_parse_complex_uri(&copy, conf->merge_slashes) != NGX_OK) return NGX_ERROR;
+    *path = copy.uri;
+    return NGX_OK;
+}
+
 static ObserverResult
 write_start(ngx_http_request_t *r, const DeciderHead *head)
 {
@@ -93,13 +116,14 @@ write_start(ngx_http_request_t *r, const DeciderHead *head)
     ngx_cp_attachment_conf_t *conf = ngx_http_get_module_loc_conf(r, ngx_http_cp_attachment_module);
     const ngx_connection_t *c = r->connection;
     const ngx_str_t *host = r->headers_in.host != NULL ? &r->headers_in.host->value : &empty;
-    const ngx_str_t *uri = r->uri.len != 0 ? &r->uri : &r->unparsed_uri;
     ngx_http_variable_value_t *parsed_host;
     u_char listening[NGX_SOCKADDR_STRLEN];
     u_char client[NGX_SOCKADDR_STRLEN];
     uint8_t flags = 0;
     Message message;
+    ngx_str_t path;
 
+    if (get_path(r, &path) != NGX_OK) return OBSERVER_TOO_LARGE;
     if (head->further) flags |= START_FURTHER;
     if (head->has_body) flags |= START_HAS_BODY;
     begin_message(&message, KIND_START, head->session, flags, 0, 1);
@@ -115,7 +139,7 @@ write_start(ngx_http_request_t *r, const DeciderHead *head)
     } else {
         add_text(&message, host->data, host->len);
     }
-    add_text(&message, uri->data, uri->len);
+    add_text(&message, path.data, path.len);
     add_text(&message, conf->waf_tag.data, conf->waf_tag.len);
     return write_message(&message, head);
 }

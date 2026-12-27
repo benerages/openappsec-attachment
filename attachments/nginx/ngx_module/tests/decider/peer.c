@@ -17,6 +17,10 @@
 /// X-Peer: head=go|pass|block|none; end=pass|block|none; wait=MS; status=N; form=N; flags=N; retry=N; title=, text= and
 /// location= with %XX for any byte; gather=N keeps the verdict until N requests wait; bad=NAME sends something that is
 /// not allowed, see send_bad. Without it, or without a name in it: head=pass, end=pass, status=403.
+/// For the body: clear=N clears up to N bytes, and more=MS after that time what has come by then. Without it, everything is
+/// cleared at once. early=pass|block with at=N decides after N bytes; find=TEXT blocks if the text is anywhere in the
+/// body; later=MS waits before the verdict at the end; rest=MS with at=N does not read for so long after N bytes, but
+/// shows that it is there; leave=N ends the connection after N bytes; sum=0 makes no checksum, for measurements.
 ///
 /// Writes one line to stdout for each message, also for its own ones (kind 9001): milliseconds, number of the
 /// connection, session, kind in hexadecimal, fields as name=value. Lines about the connections go to stderr. On SOCKET2
@@ -61,6 +65,7 @@ typedef struct {
     int64_t read_from; ///< Does not read the ring before this time.
     int64_t shown_at; ///< When it has shown the last time that it is there.
     unsigned int messages;
+    int leaves; ///< A request wants the connection to end.
     void *there, *back;
     DeciderRing from_module; ///< The reader is that of the way back, with other sizes.
     ObserverRing to_module;
@@ -77,6 +82,14 @@ typedef struct {
     char options[2048];
     int64_t due[2]; ///< When the verdicts after the head and at the end are sent.
     int gathers;
+    uint64_t cleared;
+    int64_t clear_at; ///< When everything is cleared that had to wait.
+    uint64_t clear_limit; ///< What had come then.
+    uint32_t crc;
+    char tail[256]; ///< The last bytes of the body, for a text that begins in one piece and ends in the next.
+    size_t tail_length;
+    int is_early; ///< The verdict came before the end.
+    int has_rested;
 } Session;
 
 static Mode mode;
@@ -85,6 +98,7 @@ static int64_t began_at;
 static Connection connections[MAX_CONNECTIONS];
 static Session sessions[MAX_SESSIONS];
 static unsigned int last_number;
+static int is_due; ///< A verdict does not wait until the ring is empty.
 
 /// The message that is read at the moment.
 static unsigned char message[OBSERVER_MAX_RECORD];
@@ -103,6 +117,22 @@ fail(const char *format, ...)
     fprintf(stderr, "\n");
     va_end(arguments);
     exit(1);
+}
+
+static uint32_t
+add_crc(uint32_t crc, const unsigned char *bytes, size_t length)
+{
+    static uint32_t table[256];
+    uint32_t i;
+    int bit;
+
+    if (table[1] == 0) {
+        for (i = 0; i < 256; i++) {
+            for (table[i] = i, bit = 0; bit < 8; bit++) table[i] = (table[i] >> 1) ^ (0xEDB88320u & (0u - (table[i] & 1u)));
+        }
+    }
+    for (; length > 0; bytes++, length--) crc = table[(crc ^ *bytes) & 0xFF] ^ (crc >> 8);
+    return crc;
 }
 
 static int64_t
@@ -198,7 +228,8 @@ new_session(Connection *connection, uint32_t session)
     memset(&sessions[i], 0, sizeof(sessions[i]));
     sessions[i].connection = connection;
     sessions[i].number = session;
-    sessions[i].due[0] = sessions[i].due[1] = NEVER;
+    sessions[i].due[0] = sessions[i].due[1] = sessions[i].clear_at = NEVER;
+    sessions[i].crc = 0xFFFFFFFFu;
     return &sessions[i];
 }
 
@@ -330,7 +361,7 @@ send_bad(const Session *session)
     char name[32];
     size_t length;
 
-    if (option(session, "bad", name, sizeof(name)) < 0) return 1;
+    if (option(session, "bad", name, sizeof(name)) < 0 || strcmp(name, "cleared-back") == 0) return 1;
     length = make_verdict(out, session->number, DECIDER_STEP_HEAD, DECIDER_CONTINUE, 0);
     if (strcmp(name, "short") == 0) {
         write_back(session->connection, out, length - 1);
@@ -386,9 +417,86 @@ plan(Session *session, int end)
         session->gathers = option_number(session, "gather", 0) > 0;
         session->due[0] = now() + wait;
     } else if (session->options[0] != '\0' &&
-        (option_is(session, "head", "go") || option_is(session, "head", "none")) && !option_is(session, "end", "none")) {
-        session->due[1] = now() + (option_is(session, "head", "none") ? wait : 0);
+        !session->is_early && (option_is(session, "head", "go") || option_is(session, "head", "none")) && !option_is(session, "end", "none")) {
+        session->due[1] = now() + (option_is(session, "head", "none") ? wait : option_number(session, "later", 0));
     }
+}
+
+/// Clears more of the body, if there is more.
+static void
+clear_body(Session *session)
+{
+    unsigned char out[DECIDER_MAX_VERDICT];
+    uint64_t limit = (uint64_t)option_number(session, "clear", -1);
+    uint64_t cleared = session->body;
+    size_t length;
+
+    if (session->due[0] != NEVER || session->is_early || mode == SILENT) return;
+    if (session->clear_at <= now() && session->clear_limit == 0) session->clear_limit = session->body;
+    if (session->clear_limit > limit) limit = session->clear_limit;
+    if (cleared > limit) cleared = limit;
+    if (cleared <= session->cleared) return;
+    length = make_verdict(out, session->number, DECIDER_STEP_CLEARED, DECIDER_CONTINUE, cleared);
+    if (!write_back(session->connection, out, length)) return;
+    session->cleared = cleared;
+    if (option_is(session, "bad", "cleared-back")) {
+        length = make_verdict(out, session->number, DECIDER_STEP_CLEARED, DECIDER_CONTINUE, cleared - 1);
+        write_back(session->connection, out, length);
+        fprintf(stderr, "connection %u got cleared-back\n", session->connection->number);
+    }
+}
+
+/// Takes a piece of the body, and decides if the options want it. Returns 0 if the connection has to end.
+static int
+take_piece(Session *session, const unsigned char *bytes, size_t length)
+{
+    char wanted[256];
+    char both[2 * sizeof(session->tail)];
+    int text = option(session, "find", wanted, sizeof(wanted));
+    long at = option_number(session, "at", 0);
+    long leave = option_number(session, "leave", 0);
+    int is_found = 0;
+    size_t n;
+
+    session->body += length;
+    if (option_number(session, "sum", 1) != 0) session->crc = add_crc(session->crc, bytes, length);
+    if (text > 0) {
+        n = length < sizeof(session->tail) ? length : sizeof(session->tail);
+        memcpy(both, session->tail, session->tail_length);
+        memcpy(both + session->tail_length, bytes, n);
+        is_found = memmem(both, session->tail_length + n, wanted, (size_t)text) != NULL ||
+            memmem(bytes, length, wanted, (size_t)text) != NULL;
+        if (n < sizeof(session->tail)) {
+            // A short piece only makes the end longer
+            size_t whole = session->tail_length + n;
+            size_t kept = whole < sizeof(session->tail) ? whole : sizeof(session->tail);
+
+            memcpy(session->tail, both + whole - kept, kept);
+            session->tail_length = kept;
+        } else {
+            memcpy(session->tail, bytes + length - n, n);
+            session->tail_length = n;
+        }
+    }
+    if (is_found && !session->is_early) {
+        snprintf(session->options + strlen(session->options), sizeof(session->options) - strlen(session->options), "; early=block");
+        session->is_early = 1;
+        session->due[1] = now();
+        is_due = 1;
+    }
+    if (option_number(session, "early", -1) != -1 && !session->is_early && session->body >= (uint64_t)at) {
+        session->is_early = 1;
+        session->due[1] = now();
+        is_due = 1;
+    }
+    if (option_number(session, "rest", 0) > 0 && !session->has_rested && session->body >= (uint64_t)at) {
+        session->has_rested = 1;
+        session->connection->read_from = now() + option_number(session, "rest", 0);
+    }
+    if (session->clear_at == NEVER && option_number(session, "more", 0) > 0) {
+        session->clear_at = now() + option_number(session, "more", 0);
+    }
+    return leave == 0 || session->body < (uint64_t)leave;
 }
 
 /// Sends the verdicts whose time has come. Returns the milliseconds until the next one.
@@ -404,7 +512,9 @@ send_due(void)
         int end = session->due[0] == NEVER;
         int verdict = DECIDER_PASS;
 
-        if (session->connection == NULL || session->due[end] == NEVER) continue;
+        if (session->connection == NULL) continue;
+        clear_body(session);
+        if (session->due[end] == NEVER) continue;
         if (session->gathers && !is_gathered(option_number(session, "gather", 0))) continue;
         if (session->due[end] > time) {
             if (session->due[end] - time < next) next = session->due[end] - time;
@@ -414,7 +524,7 @@ send_due(void)
             session->due[0] = session->due[1] = NEVER;
             continue;
         }
-        if (option_is(session, end ? "end" : "head", "block")) verdict = DECIDER_BLOCK;
+        if (option_is(session, session->is_early ? "early" : end ? "end" : "head", "block")) verdict = DECIDER_BLOCK;
         if (!end && option_is(session, "head", "go")) verdict = DECIDER_CONTINUE;
         if (!send_verdict(session, end ? DECIDER_STEP_END : DECIDER_STEP_HEAD, verdict)) {
             next = 1;
@@ -505,15 +615,15 @@ take_message(Connection *connection)
         case 2: {
             if (session->step != HEADERS_END) fail("a piece of the body is not in its place");
             if (bits(0) != 0 || number(1) != 0) fail("a piece has a mark or a number");
-            session->body += message_length - message_at;
             printf(" length=%zu", message_length - message_at);
+            if (!take_piece(session, message + message_at, message_length - message_at)) connection->leaves = 1;
             message_at = message_length;
             break;
         }
         case 0x8004: {
             uint64_t bytes = number(8);
 
-            printf(" bytes=%llu", (unsigned long long)bytes);
+            printf(" bytes=%llu crc=%u", (unsigned long long)bytes, ~session->crc);
             if (session->step != HEADERS_END || bytes != session->body) fail("the end is not right");
             session->step = ENDED;
             plan(session, 1);
@@ -576,7 +686,10 @@ read_all(Connection *connection)
     }
     while ((result = decider_ring_read(&connection->from_module, message, sizeof(message), &message_length)) == 1) {
         take_message(connection);
-        if (mode == CLOSE && ++connection->messages == (unsigned int)mode_value) {
+        if (is_due) send_due();
+        is_due = 0;
+        if (connection->read_from > now()) return 1;
+        if (connection->leaves || (mode == CLOSE && ++connection->messages == (unsigned int)mode_value)) {
             end_connection(connection, "the peer");
             return 0;
         }
