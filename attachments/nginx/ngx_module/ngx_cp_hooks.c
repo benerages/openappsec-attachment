@@ -38,6 +38,7 @@
 #include "ngx_cp_failing_state.h"
 #include "ngx_cp_metric.h"
 #include "ngx_cp_observer.h"
+#include "ngx_cp_decider.h"
 #include "ngx_cp_thread.h"
 #include "ngx_cp_hooks.h"
 #ifdef NGINX_ASYNC_SUPPORTED
@@ -520,6 +521,8 @@ calcProcessingTime(ngx_http_cp_session_data *session_data_p, struct timespec *ho
 ngx_int_t
 ngx_http_cp_request_and_response_size_handler(ngx_http_request_t *request)
 {
+    if (ngx_cp_decider_owns(request)) return NGX_DECLINED;
+
     write_dbg(
         DBG_LEVEL_TRACE,
         "Updateing metrics with request size %ld and response size %ld",
@@ -1741,6 +1744,8 @@ ngx_http_cp_res_body_filter_sync(ngx_http_request_t *request, ngx_chain_t *body_
 ngx_int_t
 ngx_http_cp_res_header_filter(ngx_http_request_t *request)
 {
+    if (ngx_cp_decider_owns(request)) return ngx_cp_decider_header_filter(request);
+
 #ifdef NGINX_ASYNC_SUPPORTED
     if (is_ngx_cp_async_mode_enabled_for_request(request)) {
         return ngx_http_cp_res_header_filter_async(request);
@@ -1768,6 +1773,9 @@ ngx_int_t
 ngx_http_cp_res_body_filter(ngx_http_request_t *request, ngx_chain_t *body_chain)
 {
     ngx_int_t res;
+
+    if (ngx_cp_decider_owns(request)) return ngx_http_next_response_body_filter(request, body_chain);
+
 #ifdef NGINX_ASYNC_SUPPORTED
     if (is_ngx_cp_async_mode_enabled_for_request(request)) {
         res = ngx_http_cp_res_body_filter_async(request, body_chain);
@@ -1839,9 +1847,17 @@ add_missing_host_header(ngx_http_request_t *request)
 ngx_int_t
 ngx_http_cp_req_header_handler(ngx_http_request_t *request)
 {
+    ngx_cp_attachment_conf_t *conf;
+
 #ifdef NGX_HTTP_VERSION_30
     if (add_missing_host_header(request) != NGX_OK) return NGX_HTTP_INTERNAL_SERVER_ERROR;
 #endif
+
+    if (request == request->main) {
+        conf = ngx_http_get_module_loc_conf(request, ngx_http_cp_attachment_module);
+        if (conf->engine == NGX_CP_ENGINE_RUST && conf->enable != 0) return ngx_cp_decider_handler(request);
+        ngx_cp_decider_release(request);
+    }
 
 #ifdef NGINX_ASYNC_SUPPORTED
     if (is_ngx_cp_async_mode_enabled_for_request(request)) {
@@ -1869,6 +1885,9 @@ ngx_http_cp_req_header_handler(ngx_http_request_t *request)
 ngx_int_t
 ngx_http_cp_req_body_filter(ngx_http_request_t *request, ngx_chain_t *request_body_chain)
 {
+    // A request gets here only with a decision that does not need its body
+    if (ngx_cp_decider_owns(request)) return ngx_http_next_request_body_filter(request, request_body_chain);
+
 #ifdef NGINX_ASYNC_SUPPORTED
     if (is_ngx_cp_async_mode_enabled_for_request(request)) {
         return ngx_http_cp_req_body_filter_async(request, request_body_chain);

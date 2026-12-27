@@ -164,6 +164,11 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread -fno-sanitize-recover=all \
             ../decider/ring_test.c ../../ngx_cp_decider_ring.c ../../ngx_cp_observer_ring.c -o decider_ring_test -pthread
           setarch -R ./decider_ring_test
+      - name: The page of a blocked request
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            ../decider/page_test.c ../../ngx_cp_decider_page.c -o page_test
+          ./page_test
       - name: The pause after errors
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Wno-format -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -261,6 +266,34 @@ jobs:
         run: |
           attachments/nginx/ngx_module/tests/observer/run.sh ghcr.io/benerages/openappsec-agent:1.1.38-8 image \
             a_blocked_body_that_comes_later
+      - name: Run a case of the decider
+        run: attachments/nginx/ngx_module/tests/decider/run.sh image each_form_over_each_protocol
+
+  # Requests that oas-agent decides about, with a peer in its place. No C++ agent is needed, so ARM has the same cases.
+  decider:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            protocols: 1 2 3
+          - os: ubuntu-24.04-arm
+            protocols: 1
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker logout
+      - run: docker build -f docker/nginx/Dockerfile -t image .
+      - name: Run the cases
+        env:
+          PROTOCOLS: ${{ matrix.protocols }}
+        run: attachments/nginx/ngx_module/tests/decider/run.sh image
 
   # A job of its own: only this one may write packages, and it runs nothing from the image.
   publish:

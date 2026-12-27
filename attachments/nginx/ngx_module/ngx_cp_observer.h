@@ -96,4 +96,12 @@ void ngx_cp_observer_answer(
 ///
 void ngx_cp_observer_transparent(ngx_http_request_t *request);
 
+///
+/// @brief Checks shared memory that oas-agent has sent, and maps it: its size cannot change, and all its pages are there.
+/// @param[in] fd The descriptor. It stays open.
+/// @param[in] bytes The size that is mapped.
+/// @returns The memory, or NULL if anything is not as agreed.
+///
+void *ngx_cp_observer_map(int fd, size_t bytes);
+
 #endif // __NGX_CP_OBSERVER_H__
