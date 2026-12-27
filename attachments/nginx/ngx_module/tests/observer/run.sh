@@ -5,6 +5,7 @@
 #   run.sh <agent image> <nginx image> [case...]
 # Without names, all cases run. answers_do_not_change:MODE is one mode of the peer. Each case has a new nginx and a new peer.
 # ROUNDS in the environment is the number of requests of each kind in the cases about bodies that come later, 3 without it.
+# replies.c and Dockerfile.asan are the ones in ../module.
 # With the image of Dockerfile.asan, each report of AddressSanitizer is a failure, and their folder is kept.
 # nginx does not free everything at its end, so a report about that only counts if it names the observer.
 set -euo pipefail
@@ -31,7 +32,7 @@ trap 'exit 1' INT TERM
 cc -std=c11 -Wall -Wextra -Werror -O2 -static "$here/peer.c" "$here/../../ngx_cp_observer_ring.c" -o "$dir/peer"
 # This one works in nginx with any libc, so it is linked with none
 cc -std=c11 -Wall -Wextra -Werror -O2 -ffreestanding -fno-stack-protector -fPIC -shared -nostdlib \
-  -I "$here/../../../../../core/include/attachments" "$here/replies.c" -o "$dir/replies.so"
+  -I "$here/../../../../../core/include/attachments" "$here/../module/replies.c" -o "$dir/replies.so"
 docker network create --label "$label" "$label" >/dev/null
 
 cat > "$dir/driver.py" <<'EOF2'

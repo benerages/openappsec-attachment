@@ -1,7 +1,7 @@
 # Part of the fork benerages/openappsec-attachment. Licensed under the Apache License, Version 2.0.
 #
 # nginx and the module with AddressSanitizer, only for tests. The reports are in /asan.
-#   docker build -f attachments/nginx/ngx_module/tests/observer/Dockerfile.asan -t observer-asan .
+#   docker build -f attachments/nginx/ngx_module/tests/module/Dockerfile.asan -t module-asan .
 # This is the Debian image of nginx, because the gcc of Alpine has no library for AddressSanitizer.
 FROM docker.io/library/nginx:stable AS base
 RUN set -eux; apt-get update; apt-get install -y --no-install-recommends libasan8 libbrotli1; rm -rf /var/lib/apt/lists/*
