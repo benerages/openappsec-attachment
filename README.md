@@ -22,6 +22,9 @@ Changes to upstream:
 - `attachments/nginx/ngx_module/ngx_cp_hooks.c`: the agent gets the host name of HTTP/3 requests, so events show it and exceptions for a host match. The attack test checks this.
 - `attachments/nginx/ngx_module/ngx_cp_custom_response.c`, `ngx_cp_hooks.c`: when the agent rejects the response of the server by its headers, as with `open-redirect`, the client gets the response of the policy, and nginx ends the request itself.
 - `attachments/nginx/ngx_module/ngx_cp_utils.c`, `ngx_cp_custom_response.c`: the block page is built in the memory of its request, and a blocked `HEAD` request gets no body.
+- `attachments/nginx/ngx_module/ngx_cp_io.c`: the buffers of a body go to the agent in pieces of at most 32 KiB, and headers in packets of at most 32 KiB. A larger header goes in a packet of its own.
+- `attachments/nginx/ngx_module/ngx_cp_hooks.c`, `ngx_cp_hook_threads.c`, `ngx_cp_custom_response.c`: when the agent blocks a request during its body, nginx finalizes the request itself, and the client gets the same response as for a verdict before the body.
+- `attachments/nginx/ngx_module/tests/module/`: tests of the module with the agent, `run.sh`, also with a build with AddressSanitizer.
 - `attachments/nginx/ngx_module/ngx_cp_initializer.c`: messages from the time before the worker processes start go to the error output, not to the standard input, and only from the level "info" on. Before, `nginx -t` could hang if its input was a pipe.
 - `attachments/nginx/ngx_module/ngx_cp_observer.c`, `ngx_cp_observer_ring.c`: the copies for the new agent.
 - `attachments/nginx/ngx_module/nginx_version_configuration.sh`: checks the certificate when it downloads nginx, and can use a source that is already there (`NGINX_SOURCE_DIR`).
