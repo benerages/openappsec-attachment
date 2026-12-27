@@ -28,6 +28,7 @@ typedef struct ngx_http_cp_modification_list {
     struct ngx_http_cp_modification_list *next; ///< Next node.
     HttpInjectData modification; ///< Modification data.
     char *modification_buffer; ///< Modification buffer used to store extra needed data.
+    ngx_int_t part_number; ///< The buffer of a body in its chain, NGX_CONF_UNSET if only orig_buff_index is known.
 } ngx_http_cp_modification_list;
 
 ///
@@ -75,19 +76,35 @@ ngx_http_cp_file_response_sender(
 );
 
 ///
+/// @enum RejectedPlace
+/// @brief Where the module rejects a request.
+///
+typedef enum {
+    REJECTED_REQUEST = 0, ///< Outside of the filters. The request is finalized here.
+    REJECTED_RESPONSE, ///< In the filter of the response headers. The caller finalizes the request.
+    /// In the filter of the request body. nginx finalizes the request with the status that is returned. It makes a page
+    /// for it, and the filter of the response headers then sends the block page instead.
+    REJECTED_REQUEST_BODY,
+    REJECTED_REQUEST_BODY_PAGE ///< In the filter of the response headers, after #REJECTED_REQUEST_BODY.
+} RejectedPlace;
+
+///
 /// @brief Finalizing a rejected request.
 /// @param[in, out] request NGINX request.
+/// @param[in] place Where the request is rejected.
 /// @return ngx_int_t
 ///      - #NGX_OK
 ///      - #NGX_ERROR
+///      - #NGX_DONE The request is finalized.
+///      - A status for nginx, after #REJECTED_REQUEST_BODY.
 ///
-ngx_int_t ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, int is_response_phase);
+ngx_int_t ngx_http_cp_finalize_rejected_request(ngx_http_request_t *request, RejectedPlace place);
 
 ///
-/// @brief Finalizing a Custom Response request with dynamic headers.
+/// @brief Sends a Custom Response with dynamic headers.
 /// @param[in, out] request NGINX request.
 /// @return ngx_int_t
-///      - #NGX_HTTP_CLOSE
+///      - #NGX_HTTP_CLOSE The status with which nginx finalizes the request.
 ///
 ngx_int_t ngx_http_cp_finalize_custom_response_request(ngx_http_request_t *request);
 

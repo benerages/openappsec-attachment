@@ -34,6 +34,15 @@
 #define NGX_CP_CONF_DISABLED 0
 #define NGX_CP_CONF_ENABLED 1
 
+/// The most bytes of a body, or of headers, that go into one message to the nano service.
+#define MAX_MESSAGE_DATA (32 * 1024)
+/// The bytes of a segment of the queue, as SHARED_MEMORY_SEGMENT_ENTRY_SIZE in shared_ring_queue.h.
+#define QUEUE_SEGMENT_SIZE 4096
+/// The bytes of a body message before its data: type, session id, last chunk flag and part number.
+#define BODY_MESSAGE_FIELDS_SIZE 8
+/// What sendChunkedData returns for a message with more bytes than max_write_size in shared_ring_queue.c.
+#define MESSAGE_TOO_LARGE (-2)
+
 static const ngx_int_t inspection_irrelevant = INSPECTION_IRRELEVANT;
 
 extern uint64_t metric_data[METRIC_TYPES_COUNT];
@@ -234,6 +243,7 @@ ngx_http_cp_wait_for_service(uint32_t cur_session_id, AttachmentDataType chunk_t
 /// @returns ngx_int_t
 ///         - #NGX_OK
 ///         - #NGX_ERROR
+///         - #NGX_HTTP_REQUEST_ENTITY_TOO_LARGE The data is larger than a message can be.
 ///
 static ngx_int_t
 ngx_http_cp_send_data_to_service(
@@ -256,8 +266,14 @@ ngx_http_cp_send_data_to_service(
 
     for (max_retries = 5; max_retries > 0; max_retries--) {
         err_code = sendChunkedData(ipc, fragments_sizes, (const char **)fragments, num_of_data_elem);
-        if (res == NGX_OK && err_code == 0) {
+        if (err_code == 0) {
             return NGX_OK;
+        }
+
+        if (err_code == MESSAGE_TOO_LARGE) {
+            // It does not fit later either
+            write_dbg(DBG_LEVEL_WARNING, "Failed to send data for inspection - Requested write size exceeds the write limit");
+            return NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
         }
 
         write_dbg(DBG_LEVEL_DEBUG, "Failed to send data for inspection - %d attempts remained", max_retries - 1);
@@ -266,17 +282,17 @@ ngx_http_cp_send_data_to_service(
             *was_waiting = 1;
         }
 
-        res = ngx_http_cp_wait_for_service(cur_session_id, chunk_type, tout_retries, filter_mode);
-        if (res != NGX_OK && res != NGX_AGAIN) return res;
+        do {
+            // The signal can be about a previous session.
+            res = ngx_http_cp_wait_for_service(cur_session_id, chunk_type, tout_retries, filter_mode);
+        } while (res == NGX_AGAIN);
+        if (res != NGX_OK) return res;
     }
 
     switch(err_code)
     {
         case -1:
             write_dbg(DBG_LEVEL_WARNING, "Failed to send data for inspection - Corrupted shared memory");
-            break;
-        case -2:
-            write_dbg(DBG_LEVEL_WARNING, "Failed to send data for inspection - Requested write size exceeds the write limit");
             break;
         case -3:
             write_dbg(DBG_LEVEL_WARNING, "Failed to send data for inspection - Cannot write to a full queue");
@@ -563,6 +579,7 @@ create_modification_node(HttpInjectData *modification, ngx_http_request_t *reque
     }
 
     modification_node->next = NULL;
+    modification_node->part_number = NGX_CONF_UNSET;
     modification_node->modification.is_header = modification->is_header;
     modification_node->modification.mod_type = modification->mod_type;
     modification_node->modification.injection_pos = modification->injection_pos;
@@ -882,6 +899,7 @@ ngx_http_cp_meta_data_sender(ngx_http_request_t *request, uint32_t cur_request_i
     ngx_http_variable_value_t *ngx_var;
     char *fragments[META_DATA_COUNT + 2];
     uint16_t fragments_sizes[META_DATA_COUNT + 2];
+    uint16_t empty_tag_len = 0;
     static int failure_count = 0;
 
     write_dbg(DBG_LEVEL_DEBUG, "Sending request start meta data for inspection");
@@ -996,9 +1014,16 @@ ngx_http_cp_meta_data_sender(ngx_http_request_t *request, uint32_t cur_request_i
         set_fragment_elem(fragments, fragments_sizes, &waf_tag->len, sizeof(uint16_t), WAF_TAG_SIZE + 2);
         set_fragment_elem(fragments, fragments_sizes, waf_tag->data, waf_tag->len, WAF_TAG_DATA + 2);
     } else {
-        uint16_t zero = 0;
-        set_fragment_elem(fragments, fragments_sizes, &zero, sizeof(uint16_t), WAF_TAG_SIZE + 2);
+        set_fragment_elem(fragments, fragments_sizes, &empty_tag_len, sizeof(uint16_t), WAF_TAG_SIZE + 2);
         set_fragment_elem(fragments, fragments_sizes, "", 0, WAF_TAG_DATA + 2);
+    }
+
+    // The fragments and the lengths in them have 16 bits.
+    if (request->http_protocol.len > UINT16_MAX || request->method_name.len > UINT16_MAX ||
+        maybe_host.len > UINT16_MAX || ngx_parsed_host.len > UINT16_MAX ||
+        request->unparsed_uri.len > UINT16_MAX || parsed_uri.len > UINT16_MAX ||
+        (waf_tag != NULL && waf_tag->len > UINT16_MAX)) {
+        return NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
     }
 
     // Sends all the data to the nano service.
@@ -1232,6 +1257,8 @@ ngx_http_cp_header_sender(
     ngx_uint_t header_idx = 0;
     ngx_uint_t idx_in_bulk = 0;
     ngx_uint_t num_of_bulks_sent = 0;
+    size_t bulk_size = 0;
+    size_t header_size;
     uint8_t part_count = 0;
     uint8_t bulk_part_idx = 0;
     ngx_int_t send_bulk_result;
@@ -1267,11 +1294,37 @@ ngx_http_cp_header_sender(
                 header->value.data
             );
 
+            // The fragments and the lengths in them have 16 bits.
+            if (header->key.len > UINT16_MAX || header->value.len > UINT16_MAX) {
+                write_dbg(DBG_LEVEL_WARNING, "Failed to send a header for inspection - It is larger than a message");
+                return NGX_ERROR;
+            }
+
+            header_size = 2 * sizeof(uint16_t) + header->key.len + header->value.len;
+            if (idx_in_bulk > 0 && bulk_size + header_size > MAX_MESSAGE_DATA) {
+                // This header begins the next bulk.
+                send_bulk_result = send_header_bulk(
+                    fragments,
+                    fragments_sizes,
+                    idx_in_bulk,
+                    0,
+                    bulk_part_idx,
+                    &num_of_bulks_sent,
+                    cur_request_id,
+                    filter_mode
+                );
+                if (send_bulk_result != NGX_OK) return NGX_ERROR;
+                idx_in_bulk = 0;
+                bulk_size = 0;
+                bulk_part_idx = part_count;
+            }
+
             is_last_part = (headers_iter->next == NULL && header_idx + 1 == headers_iter->nelts) ? 1 : 0;
             // Create a header bulk to send.
                 add_header_to_bulk(fragments, fragments_sizes, header, idx_in_bulk);
 
             idx_in_bulk++;
+            bulk_size += header_size;
             part_count++;
             if (idx_in_bulk < max_bulk_size && !is_last_part) continue;
 
@@ -1291,6 +1344,7 @@ ngx_http_cp_header_sender(
             if (is_last_part) break;
 
             idx_in_bulk = 0;
+            bulk_size = 0;
             bulk_part_idx = part_count;
         }
     }
@@ -1318,6 +1372,7 @@ ngx_http_cp_body_sender(
     ngx_int_t *is_last_part,
     ngx_uint_t *num_messages_sent,
     ngx_chain_t **next_elem_to_inspect,
+    size_t *next_offset,
     ngx_uint_t filter_mode
 )
 {
@@ -1329,8 +1384,12 @@ ngx_http_cp_body_sender(
     ngx_int_t is_empty_chain = 1;
     ngx_int_t res = NGX_ERROR;
     uint8_t is_last_chunk;
-    uint8_t part_count;
+    uint8_t part_index;
+    ngx_int_t part_count;
+    size_t offset = *next_offset;
     size_t buf_size;
+    size_t piece_size;
+    ngx_uint_t segments = 0;
     ngx_int_t tout_retries = min_retries_for_verdict;
     char *fragments[num_body_chunk_fragments];
     uint16_t fragments_sizes[num_body_chunk_fragments];
@@ -1350,36 +1409,39 @@ ngx_http_cp_body_sender(
     set_fragments_identifiers(fragments, fragments_sizes, (uint16_t *)&body_type, &session_data->session_id);
 
     num_parts_sent = 0;
-    part_count = (body_type == RESPONSE_BODY) ? *part_number : 0;
+    part_count = *part_number;
     
-    for (chain_iter = input; chain_iter && chunks_processed < max_chunks_to_process; chain_iter = chain_iter->next) {
+    for (chain_iter = input; chain_iter && chunks_processed < max_chunks_to_process; ) {
         // For each NGINX buffer, fragment the buffer and then send the fragments to the nano service.
+        // A buffer with more than MAX_MESSAGE_DATA bytes goes in several pieces, one for each call of this function.
         buf = chain_iter->buf;
-        is_last_chunk = buf->last_buf ? 1 : 0;
-        buf_size = buf->last - buf->pos;
+        buf_size = buf->last - buf->pos - offset;
+        piece_size = ngx_min(buf_size, MAX_MESSAGE_DATA);
+        is_last_chunk = (buf->last_buf && piece_size == buf_size) ? 1 : 0;
+        part_index = (uint8_t)part_count; // a message has only the lower 8 bits
         
         write_dbg(
             DBG_LEVEL_DEBUG,
             "Processing %s body chunk %d of size: %d, last_chunk: %d for session ID: %d",
             body_type == REQUEST_BODY ? "request" : "response",
-            part_count,
-            buf_size,
+            part_index,
+            piece_size,
             is_last_chunk,
             session_data->session_id
         );
 
-        if (buf_size > 0 || is_last_chunk) {
+        if (piece_size > 0 || is_last_chunk) {
             // Setting the fragments, including in the case of the last chunk.
             set_fragment_elem(fragments, fragments_sizes, &is_last_chunk, sizeof(is_last_chunk), 2);
-            set_fragment_elem(fragments, fragments_sizes, &part_count, sizeof(part_count), 3);
-            set_fragment_elem(fragments, fragments_sizes, buf->pos, buf->last - buf->pos, 4);
+            set_fragment_elem(fragments, fragments_sizes, &part_index, sizeof(part_index), 3);
+            set_fragment_elem(fragments, fragments_sizes, buf->pos + offset, piece_size, 4);
 
             if (body_type == REQUEST_BODY) {
-                session_data->processed_req_body_size += (buf->last - buf->pos);
+                session_data->processed_req_body_size += piece_size;
                 if (session_data->processed_req_body_size > body_size_trigger)
                     tout_retries = max_retries_for_verdict;
             } else if (body_type == RESPONSE_BODY) {
-                session_data->processed_res_body_size += (buf->last - buf->pos);
+                session_data->processed_res_body_size += piece_size;
                 if (session_data->processed_res_body_size > body_size_trigger)
                     tout_retries = max_retries_for_verdict;
             }
@@ -1404,26 +1466,39 @@ ngx_http_cp_body_sender(
                 DBG_LEVEL_DEBUG,
                 "Successfully sent %s body chunk %d to service for session ID: %d",
                 body_type == REQUEST_BODY ? "request" : "response",
-                part_count,
+                part_index,
                 session_data->session_id
             );
             
             num_parts_sent++;
             is_empty_chain = 0;
             chunks_processed++;
+            segments += (piece_size + BODY_MESSAGE_FIELDS_SIZE + QUEUE_SEGMENT_SIZE - 1) / QUEUE_SEGMENT_SIZE;
         }
 
+        if (piece_size < buf_size) {
+            // The verdict about this piece comes before the next one.
+            offset += piece_size;
+            break;
+        }
+
+        // The buffer is complete.
+        offset = 0;
+        chain_iter = chain_iter->next;
         part_count++;
 
-        if (was_waiting) {
+        // The other half of the queue stays free, so that the start of a request always fits.
+        if (was_waiting || segments >= num_of_nginx_ipc_elements / 2) {
             break;
         }
     }
 
+    *part_number = part_count;
     *is_last_part = is_last_chunk;
     *num_messages_sent = num_parts_sent;
 
-        *next_elem_to_inspect = chain_iter;
+    *next_elem_to_inspect = chain_iter;
+    *next_offset = offset;
 
     return (!is_empty_chain && num_parts_sent == 0) ? NGX_ERROR : NGX_OK;
 }
