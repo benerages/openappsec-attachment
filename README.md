@@ -16,6 +16,17 @@ load_module /usr/lib/nginx/modules/ngx_http_brotli_static_module.so;
 
 Two directives give copies of the requests, and the answers of the agent to them, to a new agent that runs beside this one: `waf_observer_socket PATH;` in `http` names its socket, and `waf_observer on;` in `http`, `server` or `location` chooses the requests. The new agent changes no answer to a client, and nginx does not wait for it. Both directives are off by default.
 
+In a location with `waf_engine rust;`, the new agent decides about the requests, and the agent of open-appsec does not get them. This is work in progress: requests with a body are answered with 503 unless the head alone lets them pass. A location without the directive works as before.
+
+```nginx
+waf_agent_socket /run/oas/agent.sock;   # http: the socket of the new agent
+waf_agent_timeout 3s;                   # http: its time for each step, 100ms to 60s, default 3s
+waf_engine rust;                        # http, server, location: cpp or rust, default cpp
+waf_agent_down pass;                    # http, server, location: pass or block, default pass
+```
+
+`waf_agent_down` counts if there is no verdict because the agent is not there or does not answer in time. With `pass` the request goes to the server without a verdict, with `block` the client gets 503. A request whose URI or whose header is over about 60,000 bytes is always answered with 414 or 431. `cp-nano-nginx-attachment off;` switches both agents off.
+
 Changes to upstream:
 
 - `docker/nginx/Dockerfile` and `.github/`: build, a test with a real attack, and the image.
@@ -27,6 +38,7 @@ Changes to upstream:
 - `attachments/nginx/ngx_module/tests/module/`: tests of the module with the agent, `run.sh`, also with a build with AddressSanitizer.
 - `attachments/nginx/ngx_module/ngx_cp_initializer.c`: messages from the time before the worker processes start go to the error output, not to the standard input, and only from the level "info" on. Before, `nginx -t` could hang if its input was a pipe.
 - `attachments/nginx/ngx_module/ngx_cp_observer.c`, `ngx_cp_observer_ring.c`: the copies for the new agent.
+- `attachments/nginx/ngx_module/ngx_cp_decider*.c`: the requests that the new agent decides about, and the page of a blocked request. nginx waits for the verdict with events. The tests are in `tests/decider/`, `run.sh` needs only the nginx image.
 - `attachments/nginx/ngx_module/nginx_version_configuration.sh`: checks the certificate when it downloads nginx, and can use a source that is already there (`NGINX_SOURCE_DIR`).
 
 ---

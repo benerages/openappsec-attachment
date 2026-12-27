@@ -1,0 +1,994 @@
+// Part of the fork benerages/openappsec-attachment. Licensed under the Apache License, Version 2.0.
+
+/// @file ngx_cp_decider.c
+/// Everything here runs in the event loop of the worker. A verdict arrives in an event of the connection to oas-agent.
+/// It is only stored there, and an event of the request itself goes on with the request.
+#include "ngx_cp_decider.h"
+
+#include <ngx_event.h>
+
+#include <errno.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include "ngx_cp_decider_answer.h"
+#include "ngx_cp_decider_message.h"
+#include "ngx_cp_decider_ring.h"
+#include "ngx_cp_observer.h"
+#include "ngx_cp_observer_ring.h"
+#include "ngx_http_cp_attachment_module.h"
+
+#define KIND_COUNTERS 0x8006
+
+#define DONE_BYTES 11
+#define DONE_LOST 2
+#define DONE_ENDED 4
+#define DONE_FURTHER 16
+
+#define MAX_TEXT 60000 ///< The most bytes of both forms of the URI together, and of a header.
+#define MAX_HEAD_SEGMENTS 480
+#define NGX_CP_HTTP_HEADER_TOO_LARGE 431 ///< nginx has only a number of its own for it.
+#define SPARE_SEGMENTS 16 ///< The longest message has 16 segments, so not more are left out at the end of the ring.
+
+#define MAX_VERDICTS 128 ///< For each event. The ring never holds more.
+#define MAX_DONES 4096
+#define MAX_DESCRIPTORS 4
+#define ROOM_MSEC 2
+#define COUNTERS_MSEC 5000
+#define FIRST_PAUSE_MSEC 100
+#define LAST_PAUSE_MSEC 1000
+
+#define BROKEN_REASON "the position of the reader is not valid"
+
+/// The counters in the order of their message.
+typedef enum {
+    SESSIONS, PASSED, BLOCKED, DOWN_CONNECT, DOWN_LOST, DOWN_FULL, DOWN_TIMEOUT, REFUSED_LENGTH, ABORTED, OPEN, COUNTERS
+} Counter;
+
+/// From STATE_PASS on, a state is final.
+typedef enum {
+    STATE_CONNECTING, ///< Waits for the connection, or for room in the ring.
+    STATE_HEAD, ///< The head is in the ring.
+    STATE_END, ///< oas-agent has said "go on", and the whole request is in the ring.
+    STATE_PASS,
+    STATE_BLOCK,
+    STATE_DOWN, ///< There is no verdict: waf_agent_down counts.
+    STATE_REFUSED ///< The module itself refuses the request.
+} State;
+
+/// What belongs to a main request, in its memory. A request has one of it, and a new session for each pass.
+typedef struct {
+    ngx_rbtree_node_t node; ///< In the tree of sessions, with the number of the session as key.
+    ngx_queue_t queue; ///< In the queue of requests that wait for the connection or for room.
+    ngx_event_t wake;
+    ngx_event_t timer;
+    ngx_http_request_t *request;
+    State state;
+    uint32_t session; ///< The number of the session, once it is listed.
+    ngx_uint_t segments; ///< What the head takes in the ring.
+    ngx_uint_t messages; ///< How many messages had come when the timer began.
+    uint64_t sent; ///< Bytes of the body that are in the ring.
+    uint64_t cleared; ///< Bytes of the body that can go on.
+    unsigned active:1; ///< The pass has begun, and no other engine has taken over.
+    unsigned listed:1; ///< In the tree. The start was written, and the end of the session was not.
+    unsigned queued:1; ///< In the queue.
+    unsigned no_room:1; ///< It has found the ring full.
+    unsigned went_on:1; ///< oas-agent has said "go on".
+    unsigned waits:1; ///< The request is woken when there is a verdict.
+    unsigned decided:1; ///< This pass goes on, and the access phase calls the handler once more.
+    unsigned further:1; ///< A pass after an internal redirect.
+    unsigned has_body:1;
+    unsigned answer_due:1; ///< The next response header is replaced by the answer.
+    DeciderAnswer answer;
+} Decision;
+
+typedef enum { PEER_AWAY, PEER_GREETING, PEER_READY } PeerState;
+
+/// The connection to oas-agent.
+static struct {
+    PeerState state;
+    ngx_uint_t number; ///< A new one for each attempt.
+    ngx_connection_t *connection;
+    unsigned char answer[DECIDER_READY_BYTES];
+    size_t answered;
+    int descriptors[MAX_DESCRIPTORS];
+    ngx_uint_t descriptor_count;
+    void *there, *back; ///< The shared memory of both ways.
+    ObserverRing to_agent;
+    DeciderRing from_agent;
+    ngx_uint_t messages; ///< Messages that have come over all connections.
+    ngx_msec_t again; ///< When it has connected again at once the last time.
+    ngx_uint_t attempts; ///< Attempts without a success before the next one.
+    unsigned char (*dones)[DONE_BYTES]; ///< Ends of sessions that had no room, a ring of MAX_DONES.
+    ngx_uint_t first_done, done_count;
+} peer;
+
+static struct sockaddr_un address; ///< The family is 0 if no location uses oas-agent.
+static ngx_msec_t step_msec;
+static ngx_flag_t is_old_logged;
+
+static ngx_connection_t no_connection; ///< Own events have this one, with the descriptor -1.
+static ngx_event_t attempt_timer; ///< The end of an attempt, or the time for the next one.
+static ngx_event_t room_timer;
+static ngx_event_t counters_timer;
+static ngx_event_t notice; ///< Wakes oas-agent once for all messages of a round.
+static ngx_event_t leaving; ///< The worker ends and nobody waits any more.
+
+static ngx_rbtree_t sessions;
+static ngx_rbtree_node_t no_session;
+static ngx_queue_t waiting;
+static ngx_uint_t undecided; ///< Requests without a verdict.
+static uint32_t last_session;
+
+static uint64_t counters[COUNTERS];
+static uint64_t written_counters[COUNTERS]; ///< The counters as they were written to this connection.
+
+static void connect_to_agent(void);
+static void end_connection(const char *reason);
+
+static ngx_flag_t
+is_final(const Decision *d)
+{
+    return d->state >= STATE_PASS;
+}
+
+static void
+prepare_event(ngx_event_t *event, ngx_event_handler_pt handler, ngx_flag_t cancelable)
+{
+    ngx_memzero(event, sizeof(*event));
+    event->handler = handler;
+    event->log = ngx_cycle->log;
+    event->data = &no_connection;
+    event->cancelable = cancelable;
+}
+
+static void
+stop_event(ngx_event_t *event)
+{
+    if (event->timer_set) ngx_del_timer(event);
+    if (event->posted) {
+        ngx_delete_posted_event(event);
+    }
+}
+
+// ---------------------------------------------------------------- decisions
+
+/// @brief Gives a session its verdict, or the reason why there is none. Uses nothing that can end the request.
+static void
+decide(Decision *d, State state, Counter counter)
+{
+    d->state = state;
+    counters[counter]++;
+    counters[OPEN]--;
+    if (d->timer.timer_set) ngx_del_timer(&d->timer);
+    if (d->queued) {
+        ngx_queue_remove(&d->queue);
+        d->queued = 0;
+    }
+    if (d->waits) {
+        ngx_post_event(&d->wake, &ngx_posted_events);
+    }
+
+    if (--undecided > 0 || peer.connection == NULL) return;
+    peer.connection->idle = 1;
+    if (ngx_exiting) {
+        ngx_post_event(&leaving, &ngx_posted_events);
+    }
+}
+
+/// @brief Decides that the request gets only a status from the module itself.
+static void
+refuse(Decision *d, ngx_uint_t status, Counter counter)
+{
+    ngx_memzero(&d->answer, sizeof(d->answer));
+    d->answer.status = status;
+    decide(d, STATE_REFUSED, counter);
+}
+
+static Decision *
+find_session(uint32_t session)
+{
+    ngx_rbtree_node_t *node = sessions.root;
+
+    while (node != &no_session && node->key != session) node = session < node->key ? node->left : node->right;
+    return node != &no_session ? (Decision *)(void *)((char *)node - offsetof(Decision, node)) : NULL;
+}
+
+/// @brief Does what a message of oas-agent says.
+/// @returns 0 if the message is not allowed in the state of its session.
+static ngx_flag_t
+take_verdict(uint32_t session, const DeciderVerdict *verdict)
+{
+    Decision *d = find_session(session);
+
+    peer.messages++;
+    if (d == NULL || is_final(d)) return 1;
+
+    if (verdict->verdict == DECIDER_PASS) {
+        decide(d, STATE_PASS, PASSED);
+        return 1;
+    }
+    if (verdict->verdict == DECIDER_BLOCK) {
+        ngx_cp_decider_keep_answer(&d->answer, d->request->pool, verdict);
+        decide(d, STATE_BLOCK, BLOCKED);
+        return 1;
+    }
+    if (verdict->step == DECIDER_STEP_CLEARED) {
+        if (!d->went_on || verdict->cleared < d->cleared || verdict->cleared > d->sent) return 0;
+        d->cleared = verdict->cleared;
+        return 1;
+    }
+
+    if (d->went_on) return 0;
+    d->went_on = 1;
+    d->state = STATE_END;
+    // The next part sends the body. Until then, a body that needs a verdict does not pass.
+    if (d->has_body) refuse(d, NGX_HTTP_SERVICE_UNAVAILABLE, BLOCKED);
+    return 1;
+}
+
+/// @brief Reads what has come from oas-agent, at most MAX_VERDICTS messages.
+/// @returns NGX_OK if the ring is empty, NGX_AGAIN if there can be more, NGX_ERROR if the connection has ended.
+static ngx_int_t
+read_verdicts(void)
+{
+    unsigned char message[DECIDER_MAX_VERDICT];
+    DeciderVerdict verdict;
+    uint32_t session;
+    size_t length;
+    ngx_uint_t i;
+    int result;
+
+    for (i = 0; i < MAX_VERDICTS; i++) {
+        result = decider_ring_read(&peer.from_agent, message, sizeof(message), &length);
+        if (result == 0) return NGX_OK;
+        if (result < 0 || decider_parse(message, length, &session, &verdict) != 0 || !take_verdict(session, &verdict)) {
+            end_connection("a message of oas-agent is not valid");
+            return NGX_ERROR;
+        }
+    }
+    return NGX_AGAIN;
+}
+
+// ---------------------------------------------------------------- messages
+
+static void
+start_timer(Decision *d)
+{
+    d->messages = peer.messages;
+    // nginx leaves a timer that is set as it is if the new time is less than 300 ms away
+    if (d->timer.timer_set) ngx_del_timer(&d->timer);
+    ngx_add_timer(&d->timer, step_msec);
+}
+
+/// @brief Writes the head of a request that waits in the queue, all of it or nothing.
+/// @returns NGX_OK, NGX_AGAIN if there is no room, or NGX_ERROR if the connection has ended.
+static ngx_int_t
+send_head(Decision *d)
+{
+    int in_use = decider_ring_in_use(&peer.to_agent);
+    DeciderHead head;
+
+    if (in_use < 0) {
+        end_connection(BROKEN_REASON);
+        return NGX_ERROR;
+    }
+    if (d->segments + SPARE_SEGMENTS > (ngx_uint_t)(OBSERVER_SEGMENTS - 1 - in_use)) {
+        if (!d->no_room) start_timer(d);
+        d->no_room = 1;
+        return NGX_AGAIN;
+    }
+
+    do {
+        if (++last_session == 0) last_session = 1;
+    } while (find_session(last_session) != NULL);
+    head = (DeciderHead) { &peer.to_agent, NULL, last_session, d->further, d->has_body };
+    if (ngx_cp_decider_write_head(d->request, &head) != OBSERVER_WRITTEN) {
+        end_connection("a head does not fit into the ring");
+        return NGX_ERROR;
+    }
+    ngx_post_event(&notice, &ngx_posted_events);
+
+    ngx_queue_remove(&d->queue);
+    d->queued = 0;
+    d->session = last_session;
+    d->node.key = last_session;
+    ngx_rbtree_insert(&sessions, &d->node);
+    d->listed = 1;
+    d->state = STATE_HEAD;
+    start_timer(d);
+    return NGX_OK;
+}
+
+/// @brief Writes one record that is already complete.
+static ObserverResult
+write_record(const unsigned char *record, uint16_t size)
+{
+    const char *fragment = (const char *)record;
+    ObserverResult result = observer_ring_write(&peer.to_agent, &fragment, &size, 1);
+
+    if (result == OBSERVER_WRITTEN) {
+        ngx_post_event(&notice, &ngx_posted_events);
+    }
+    return result;
+}
+
+/// @brief Writes the ends of sessions that had no room.
+/// @returns The result of the last one, OBSERVER_WRITTEN if none is left.
+static ObserverResult
+write_dones(void)
+{
+    ObserverResult result;
+
+    while (peer.done_count > 0) {
+        result = write_record(peer.dones[peer.first_done], DONE_BYTES);
+        if (result != OBSERVER_WRITTEN) return result;
+        peer.first_done = (peer.first_done + 1) % MAX_DONES;
+        peer.done_count--;
+    }
+    return OBSERVER_WRITTEN;
+}
+
+/// @brief Writes what waits for room or for the connection, in its order, as far as there is room.
+static void
+write_waiting(void)
+{
+    ObserverResult result = write_dones();
+
+    if (result == OBSERVER_BROKEN) {
+        end_connection(BROKEN_REASON);
+        return;
+    }
+    while (result == OBSERVER_WRITTEN) {
+        ngx_int_t sent;
+
+        if (ngx_queue_empty(&waiting)) return;
+        sent = send_head(ngx_queue_data(ngx_queue_head(&waiting), Decision, queue));
+        if (sent == NGX_ERROR) return;
+        if (sent == NGX_AGAIN) break;
+    }
+    if (!room_timer.timer_set) ngx_add_timer(&room_timer, ROOM_MSEC);
+}
+
+static void
+handle_room_timer(ngx_event_t *event)
+{
+    (void)event;
+    if (peer.state == PEER_READY) write_waiting();
+}
+
+/// @brief Writes the end of a session. It is not lost if there is no room now.
+static void
+send_done(const Decision *d, ngx_uint_t status)
+{
+    unsigned char record[DONE_BYTES];
+    ObserverResult result = OBSERVER_FULL;
+    uint16_t verdict = 0;
+    uint8_t flags = 0;
+
+    if (d->state == STATE_PASS) verdict = DECIDER_PASS;
+    if (d->state == STATE_BLOCK) verdict = DECIDER_BLOCK;
+    if (d->state == STATE_REFUSED) flags |= DONE_LOST;
+    if (!d->has_body) flags |= DONE_ENDED;
+    if (d->further) flags |= DONE_FURTHER;
+    observer_done_record(record, d->session, flags, verdict, (uint16_t)status);
+
+    if (peer.done_count == 0) result = write_record(record, sizeof(record));
+    if (result == OBSERVER_WRITTEN) return;
+    if (result == OBSERVER_BROKEN) {
+        end_connection(BROKEN_REASON);
+        return;
+    }
+    if (peer.dones == NULL) peer.dones = ngx_alloc(MAX_DONES * DONE_BYTES, ngx_cycle->log);
+    if (peer.dones == NULL || peer.done_count == MAX_DONES) {
+        end_connection("oas-agent does not read");
+        return;
+    }
+    memcpy(peer.dones[(peer.first_done + peer.done_count++) % MAX_DONES], record, sizeof(record));
+    if (!room_timer.timer_set) ngx_add_timer(&room_timer, ROOM_MSEC);
+}
+
+/// @brief Writes the counters if they have changed. If they do not fit, the next run of the timer tries again.
+static void
+write_counters(ngx_flag_t always)
+{
+    unsigned char record[6 + sizeof(counters)] = { KIND_COUNTERS & 0xFF, KIND_COUNTERS >> 8 };
+    ObserverResult result;
+
+    if (!always && memcmp(counters, written_counters, sizeof(counters)) == 0) return;
+    memcpy(record + 6, counters, sizeof(counters));
+    result = write_record(record, sizeof(record));
+    if (result == OBSERVER_WRITTEN) memcpy(written_counters, counters, sizeof(counters));
+    if (result == OBSERVER_BROKEN) end_connection(BROKEN_REASON);
+}
+
+static void
+handle_counters_timer(ngx_event_t *event)
+{
+    write_counters(0);
+    if (peer.state == PEER_READY) ngx_add_timer(event, COUNTERS_MSEC);
+}
+
+// ---------------------------------------------------------------- the connection
+
+/// @brief Checks after a call that does not wait if it only could do nothing now.
+static ngx_flag_t
+is_nothing_now(void)
+{
+    return errno == EAGAIN || errno == EINTR;
+}
+
+/// @brief Reads and drops the bytes that only wake this side.
+/// @returns 0 if the other side has closed the connection.
+static ngx_flag_t
+drop_bytes(void)
+{
+    unsigned char bytes[512];
+    ssize_t received;
+
+    do {
+        received = recv(peer.connection->fd, bytes, sizeof(bytes), MSG_DONTWAIT);
+    } while (received > 0 || (received < 0 && errno == EINTR));
+    return received < 0 && errno == EAGAIN;
+}
+
+/// @brief Writes the last messages of a worker that ends and that nobody waits for, and gives the connection back.
+static void
+leave(void)
+{
+    if (peer.state == PEER_READY && write_dones() != OBSERVER_BROKEN) write_counters(0);
+    end_connection("the worker ends");
+}
+
+static void
+handle_leaving(ngx_event_t *event)
+{
+    (void)event;
+    if (ngx_exiting && undecided == 0) leave();
+}
+
+static void
+handle_notice(ngx_event_t *event)
+{
+    if (peer.state != PEER_READY) return;
+    if (send(peer.connection->fd, "", 1, MSG_DONTWAIT | MSG_NOSIGNAL) == 1 || errno == EAGAIN) return;
+    if (errno == EINTR) {
+        ngx_post_event(event, &ngx_posted_next_events);
+        return;
+    }
+    // What it has written before its end still counts
+    if (read_verdicts() != NGX_ERROR) end_connection("oas-agent has closed it");
+}
+
+/// @brief Reads what is there of the answer to the greeting. The descriptors come with its first bytes.
+/// @returns NGX_OK if the connection stands, NGX_AGAIN if bytes are missing, or NGX_ERROR.
+static ngx_int_t
+receive_answer(void)
+{
+    union {
+        struct cmsghdr header;
+        unsigned char bytes[CMSG_SPACE(MAX_DESCRIPTORS * sizeof(int))];
+    } control;
+    size_t wanted = peer.answered < DECIDER_REFUSED_BYTES ? DECIDER_REFUSED_BYTES : DECIDER_READY_BYTES;
+    struct iovec part = { peer.answer + peer.answered, wanted - peer.answered };
+    struct msghdr message;
+    struct cmsghdr *header;
+    ngx_uint_t count;
+    ssize_t received;
+    int status;
+
+    ngx_memzero(&message, sizeof(message));
+    message.msg_iov = &part;
+    message.msg_iovlen = 1;
+    message.msg_control = &control;
+    message.msg_controllen = sizeof(control);
+    received = recvmsg(peer.connection->fd, &message, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+    if (received < 0) return is_nothing_now() ? NGX_AGAIN : NGX_ERROR;
+
+    header = CMSG_FIRSTHDR(&message);
+    if (header != NULL && header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS) {
+        count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        // The kernel gives not more than there is place for. A second group is not as agreed.
+        if (peer.descriptor_count > 0 || count > MAX_DESCRIPTORS) return NGX_ERROR;
+        memcpy(peer.descriptors, CMSG_DATA(header), count * sizeof(int));
+        peer.descriptor_count = count;
+    }
+    if (received == 0 || (message.msg_flags & MSG_CTRUNC)) return NGX_ERROR;
+    peer.answered += (size_t)received;
+    if (peer.answered < wanted) return NGX_AGAIN;
+
+    status = decider_check_answer(peer.answer, wanted);
+    if (status == 1 && !is_old_logged) {
+        is_old_logged = 1;
+        ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0, "oas-agent has an older version and does not decide about requests");
+    }
+    if (status != 0) return NGX_ERROR;
+    if (wanted < DECIDER_READY_BYTES) return receive_answer();
+
+    if (peer.descriptor_count != 2) return NGX_ERROR;
+    peer.there = ngx_cp_observer_map(peer.descriptors[0], OBSERVER_BYTES);
+    peer.back = ngx_cp_observer_map(peer.descriptors[1], DECIDER_BYTES);
+    if (peer.there == NULL || peer.back == NULL) return NGX_ERROR;
+    if (observer_ring_init(&peer.to_agent, peer.there, OBSERVER_BYTES, OBSERVER_SEGMENTS) != 0) return NGX_ERROR;
+    return decider_ring_init(&peer.from_agent, peer.back, DECIDER_BYTES, DECIDER_SEGMENTS) == 0 ? NGX_OK : NGX_ERROR;
+}
+
+static void
+close_descriptors(void)
+{
+    while (peer.descriptor_count > 0) close(peer.descriptors[--peer.descriptor_count]);
+}
+
+/// @brief The connection stands: the counters go first, then what has waited for it.
+static void
+begin_connection(void)
+{
+    close_descriptors();
+    ngx_del_timer(&attempt_timer);
+    peer.state = PEER_READY;
+    ngx_log_error(NGX_LOG_NOTICE, ngx_cycle->log, 0, "the connection to oas-agent stands");
+    ngx_add_timer(&counters_timer, COUNTERS_MSEC);
+    write_counters(1);
+    if (peer.state == PEER_READY) write_waiting();
+}
+
+/// @brief The read event of the connection.
+static void
+handle_agent(ngx_event_t *event)
+{
+    ngx_connection_t *c = event->data;
+    ngx_uint_t number = peer.number;
+    ngx_flag_t is_open;
+    ngx_int_t result;
+
+    // nginx has set this mark because the worker ends and the connection is idle
+    if (c->close) {
+        leave();
+        return;
+    }
+    if (peer.state == PEER_GREETING) {
+        result = receive_answer();
+        if (result == NGX_ERROR) {
+            end_connection("the answer is not valid");
+            return;
+        }
+        if (result == NGX_OK) begin_connection();
+    }
+    if (peer.state == PEER_READY) {
+        is_open = drop_bytes();
+        result = read_verdicts();
+        if (result == NGX_ERROR) return;
+        if (!is_open) {
+            end_connection("oas-agent has closed it");
+            return;
+        }
+        if (result == NGX_AGAIN) {
+            ngx_post_event(c->read, &ngx_posted_next_events);
+        }
+    }
+    if (number != peer.number || peer.state == PEER_AWAY) return;
+    if (ngx_handle_read_event(c->read, 0) != NGX_OK) end_connection("its events do not work");
+}
+
+/// @brief Decides when the next attempt is: at once, then after 100, 200, 400 and 800 ms, then each second.
+static void
+plan_attempt(void)
+{
+    ngx_uint_t attempts = peer.attempts++;
+
+    if (address.sun_family == 0 || ngx_exiting) return;
+    if (attempts == 0) {
+        connect_to_agent();
+        return;
+    }
+    ngx_add_timer(&attempt_timer, ngx_min(FIRST_PAUSE_MSEC << ngx_min(attempts - 1, 4), LAST_PAUSE_MSEC));
+}
+
+/// @brief Connects and sends the greeting. If that works, an attempt is running.
+static void
+connect_to_agent(void)
+{
+    unsigned char hello[32];
+    ngx_connection_t *c = NULL;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+
+    decider_hello(hello, ngx_worker, get_saved_num_of_workers(), getpid(), geteuid(), getegid(), step_msec);
+    if (fd >= 0 && connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0 &&
+        send(fd, hello, sizeof(hello), MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)sizeof(hello)) {
+        c = ngx_get_connection(fd, ngx_cycle->log);
+    }
+    if (c == NULL) {
+        if (fd >= 0) close(fd);
+        plan_attempt();
+        return;
+    }
+
+    c->read->handler = handle_agent;
+    c->read->log = c->log;
+    c->write->log = c->log;
+    c->idle = undecided == 0;
+    peer.connection = c;
+    peer.state = PEER_GREETING;
+    peer.number++;
+    peer.answered = 0;
+    ngx_add_timer(&attempt_timer, step_msec);
+    if (ngx_handle_read_event(c->read, 0) != NGX_OK) end_connection("its events do not work");
+}
+
+/// @brief The time of an attempt is over, or the next one is due.
+static void
+handle_attempt_timer(ngx_event_t *event)
+{
+    (void)event;
+    if (peer.state == PEER_GREETING) end_connection("the answer does not come");
+    else if (peer.state == PEER_AWAY && !ngx_exiting) connect_to_agent();
+}
+
+/// @brief Ends the connection, or the attempt. Each request that waits goes on without a verdict, and the next attempt
+/// is planned.
+/// @param[in] reason The reason for the log.
+static void
+end_connection(const char *reason)
+{
+    PeerState state = peer.state;
+    ngx_rbtree_node_t *node;
+    Decision *d;
+
+    if (state == PEER_AWAY) return;
+    peer.state = PEER_AWAY;
+    if (state == PEER_READY) {
+        ngx_log_error(ngx_exiting || ngx_terminate ? NGX_LOG_NOTICE : NGX_LOG_ERR, ngx_cycle->log, 0,
+            "the connection to oas-agent has ended: %s", reason);
+        // At once, but not again and again with an agent that always ends the connection
+        peer.attempts = 1;
+        if (ngx_current_msec - peer.again >= LAST_PAUSE_MSEC) {
+            peer.attempts = 0;
+            peer.again = ngx_current_msec;
+        }
+    }
+    ngx_close_connection(peer.connection);
+    peer.connection = NULL;
+    close_descriptors();
+    if (peer.there != NULL) munmap(peer.there, OBSERVER_BYTES);
+    if (peer.back != NULL) munmap(peer.back, DECIDER_BYTES);
+    peer.there = peer.back = NULL;
+    peer.done_count = 0;
+    stop_event(&attempt_timer);
+    stop_event(&room_timer);
+    stop_event(&counters_timer);
+    stop_event(&notice);
+
+    while (sessions.root != &no_session) {
+        node = sessions.root;
+        ngx_rbtree_delete(&sessions, node);
+        d = (Decision *)(void *)((char *)node - offsetof(Decision, node));
+        d->listed = 0;
+        if (!is_final(d)) decide(d, STATE_DOWN, DOWN_LOST);
+    }
+    while (!ngx_queue_empty(&waiting)) {
+        d = ngx_queue_data(ngx_queue_head(&waiting), Decision, queue);
+        decide(d, STATE_DOWN, state == PEER_READY ? DOWN_LOST : DOWN_CONNECT);
+    }
+    plan_attempt();
+}
+
+void
+ngx_cp_decider_init_worker(ngx_cycle_t *cycle)
+{
+    ngx_cp_attachment_conf_t *conf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_cp_attachment_module);
+
+    if (ngx_process != NGX_PROCESS_WORKER && ngx_process != NGX_PROCESS_SINGLE) return;
+    if (conf == NULL || !conf->uses_rust) return;
+
+    ngx_memzero(&address, sizeof(address));
+    address.sun_family = AF_UNIX;
+    memcpy(address.sun_path, conf->agent_socket.data, conf->agent_socket.len);
+    step_msec = conf->agent_timeout;
+
+    no_connection.fd = (ngx_socket_t)-1;
+    ngx_rbtree_init(&sessions, &no_session, ngx_rbtree_insert_value);
+    ngx_queue_init(&waiting);
+    prepare_event(&attempt_timer, handle_attempt_timer, 1);
+    prepare_event(&room_timer, handle_room_timer, 1);
+    prepare_event(&counters_timer, handle_counters_timer, 1);
+    prepare_event(&notice, handle_notice, 0);
+    prepare_event(&leaving, handle_leaving, 0);
+    plan_attempt();
+}
+
+void
+ngx_cp_decider_fini_worker(void)
+{
+    if (address.sun_family == 0) return;
+    address.sun_family = 0;
+    leave();
+    stop_event(&attempt_timer);
+}
+
+// ---------------------------------------------------------------- requests
+
+/// @brief The time for a step is over. A verdict that is there already still counts.
+static void
+handle_step_timer(ngx_event_t *event)
+{
+    Decision *d = (Decision *)(void *)((char *)event - offsetof(Decision, timer));
+    ngx_int_t result = peer.state == PEER_READY ? read_verdicts() : NGX_OK;
+
+    if (result == NGX_AGAIN) {
+        ngx_post_event(peer.connection->read, &ngx_posted_next_events);
+    }
+    if (is_final(d)) return;
+    if (d->state == STATE_CONNECTING) {
+        decide(d, STATE_DOWN, d->no_room ? DOWN_FULL : DOWN_CONNECT);
+    } else {
+        decide(d, STATE_DOWN, DOWN_TIMEOUT);
+    }
+    // Without any message in all this time, the others do not wait for their own time
+    if (peer.state == PEER_READY && peer.messages == d->messages) end_connection("oas-agent does not answer");
+}
+
+/// @brief Goes on with a request after its decision, as nginx does it after an event of the client.
+static void
+handle_wake(ngx_event_t *event)
+{
+    Decision *d = (Decision *)(void *)((char *)event - offsetof(Decision, wake));
+    ngx_http_request_t *r = d->request;
+    ngx_connection_t *c = r->connection;
+
+    ngx_http_set_log_request(c->log, r);
+    if (r->done) return;
+    r->write_event_handler(r);
+    // The request can be gone here
+    ngx_http_run_posted_requests(c);
+}
+
+/// @brief Ends the pass and its session.
+static void
+end_pass(Decision *d, ngx_uint_t status)
+{
+    d->active = 0;
+    d->waits = 0;
+    if (!is_final(d)) decide(d, STATE_DOWN, ABORTED);
+    stop_event(&d->wake);
+    if (!d->listed) return;
+    ngx_rbtree_delete(&sessions, &d->node);
+    d->listed = 0;
+    send_done(d, status);
+}
+
+/// @brief The cleanup of the request. Its memory ends at the moment, so nothing is taken from there.
+static void
+handle_cleanup(void *data)
+{
+    Decision *d = data;
+    ngx_http_request_t *r = d->request;
+
+    if (d->active) end_pass(d, r->err_status ? r->err_status : r->headers_out.status);
+}
+
+/// @brief Finds what belongs to a main request. An internal redirect clears the contexts of the modules, but not this.
+static Decision *
+find_decision(ngx_http_request_t *r)
+{
+    ngx_pool_cleanup_t *cleanup;
+
+    if (address.sun_family == 0) return NULL;
+    for (cleanup = r->pool->cleanup; cleanup != NULL; cleanup = cleanup->next) {
+        if (cleanup->handler == handle_cleanup) return cleanup->data;
+    }
+    return NULL;
+}
+
+ngx_flag_t
+ngx_cp_decider_owns(ngx_http_request_t *r)
+{
+    Decision *d = find_decision(r->main);
+
+    return d != NULL && d->active;
+}
+
+void
+ngx_cp_decider_release(ngx_http_request_t *r)
+{
+    Decision *d = find_decision(r);
+
+    if (d != NULL && d->active) end_pass(d, r->err_status);
+}
+
+/// @brief Checks if a body follows, or is still there after an internal redirect.
+static ngx_flag_t
+has_body(const ngx_http_request_t *r)
+{
+    if (r->discard_body) return 0;
+    if (r->request_body != NULL) return r->request_body->bufs != NULL || r->request_body->rest != 0;
+    return r->headers_in.chunked || r->headers_in.content_length_n > 0;
+}
+
+/// @brief Gives the status for a request with a URI or a header that is too long to be examined, or 0.
+static ngx_uint_t
+check_lengths(const ngx_http_request_t *r)
+{
+    const ngx_list_part_t *part;
+    const ngx_table_elt_t *header;
+    ngx_uint_t i;
+
+    if (r->unparsed_uri.len + r->uri.len > MAX_TEXT) return NGX_HTTP_REQUEST_URI_TOO_LARGE;
+    for (part = &r->headers_in.headers.part; part != NULL; part = part->next) {
+        for (header = part->elts, i = 0; i < part->nelts; i++) {
+            if (header[i].key.len + header[i].value.len > MAX_TEXT) return NGX_CP_HTTP_HEADER_TOO_LARGE;
+        }
+    }
+    return 0;
+}
+
+/// @brief Begins the session of a pass. It can be decided at once.
+static void
+begin_pass(Decision *d)
+{
+    ngx_http_request_t *r = d->request;
+    ngx_uint_t status = check_lengths(r);
+    DeciderHead count;
+
+    d->state = STATE_CONNECTING;
+    d->segments = 0;
+    d->sent = d->cleared = 0;
+    d->active = 1;
+    d->no_room = d->went_on = d->waits = d->decided = d->answer_due = 0;
+    d->further = r->internal;
+    d->has_body = has_body(r);
+    counters[SESSIONS]++;
+    counters[OPEN]++;
+    undecided++;
+    if (peer.connection != NULL) peer.connection->idle = 0;
+
+    // The headers are not too long here, so only the start can be
+    count = (DeciderHead) { NULL, &d->segments, 0, d->further, d->has_body };
+    if (status == 0 && ngx_cp_decider_write_head(r, &count) != OBSERVER_WRITTEN) status = NGX_HTTP_REQUEST_URI_TOO_LARGE;
+    if (status == 0 && d->segments > MAX_HEAD_SEGMENTS) status = NGX_CP_HTTP_HEADER_TOO_LARGE;
+    if (status != 0) {
+        refuse(d, status, REFUSED_LENGTH);
+        return;
+    }
+
+    // A worker that ends has given its connection back, and makes a new one for a request that still comes
+    if (peer.state == PEER_AWAY && ngx_exiting) connect_to_agent();
+    if (peer.state == PEER_AWAY) {
+        decide(d, STATE_DOWN, DOWN_CONNECT);
+        return;
+    }
+    ngx_queue_insert_tail(&waiting, &d->queue);
+    d->queued = 1;
+    start_timer(d);
+    if (peer.state != PEER_READY) return;
+    if (room_timer.timer_set) {
+        d->no_room = 1;
+    } else {
+        write_waiting();
+    }
+}
+
+/// @brief Checks if a decision lets the request go on.
+static ngx_flag_t
+is_passing(ngx_http_request_t *r, const Decision *d)
+{
+    ngx_cp_attachment_conf_t *conf = ngx_http_get_module_loc_conf(r, ngx_http_cp_attachment_module);
+
+    return d->state == STATE_PASS || (d->state == STATE_DOWN && conf->agent_down == NGX_CP_AGENT_DOWN_PASS);
+}
+
+/// @brief Ends the request with its answer, which the filter of the response header makes. Nothing of the request can be
+/// used after it.
+static void
+send_answer(ngx_http_request_t *r, Decision *d)
+{
+    if (d->state == STATE_DOWN) {
+        ngx_memzero(&d->answer, sizeof(d->answer));
+        d->answer.status = NGX_HTTP_SERVICE_UNAVAILABLE;
+    }
+    d->answer_due = 1;
+    r->error_page = 1; // so nginx does not look for another page
+    if (r->request_body != NULL && (r->request_body->rest != 0 || r->reading_body)) {
+        r->keepalive = 0;
+        r->lingering_close = 1;
+    }
+    ngx_http_finalize_request(r, NGX_HTTP_FORBIDDEN);
+}
+
+/// @brief Checks if a client of HTTP/3 has cancelled the request. ngx_http_test_reading does not see it.
+static ngx_flag_t
+is_cancelled(const ngx_http_request_t *r)
+{
+#if (NGX_HTTP_V3)
+    return r->connection->quic != NULL && r->connection->write->error;
+#else
+    (void)r;
+    return 0;
+#endif
+}
+
+/// @brief The write handler of a request that waits in the access phase. nginx can call it at any time.
+static void
+wait_for_head(ngx_http_request_t *r)
+{
+    Decision *d = find_decision(r);
+
+    if (is_cancelled(r)) {
+        ngx_http_finalize_request(r, NGX_HTTP_CLIENT_CLOSED_REQUEST);
+        return;
+    }
+    if (d == NULL || !is_final(d)) return;
+    d->waits = 0;
+    if (!is_passing(r, d)) {
+        send_answer(r, d);
+        return;
+    }
+    if (ngx_handle_read_event(r->connection->read, 0) != NGX_OK) {
+        ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
+        return;
+    }
+    d->decided = 1;
+    r->read_event_handler = ngx_http_block_reading;
+    r->write_event_handler = ngx_http_core_run_phases;
+    ngx_http_core_run_phases(r);
+}
+
+ngx_int_t
+ngx_cp_decider_handler(ngx_http_request_t *r)
+{
+    ngx_event_t *read = r->connection->read;
+    Decision *d = find_decision(r);
+    ngx_pool_cleanup_t *cleanup;
+
+    if (d != NULL && d->active && d->decided) {
+        d->decided = 0;
+        return NGX_DECLINED;
+    }
+    if (d == NULL) {
+        cleanup = ngx_pool_cleanup_add(r->pool, sizeof(Decision));
+        if (cleanup == NULL) return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        d = cleanup->data;
+        ngx_memzero(d, sizeof(*d));
+        d->request = r;
+        prepare_event(&d->wake, handle_wake, 0);
+        prepare_event(&d->timer, handle_step_timer, 0);
+        cleanup->handler = handle_cleanup;
+    }
+    if (d->active) end_pass(d, r->err_status);
+    begin_pass(d);
+
+    if (is_final(d)) {
+        if (is_passing(r, d)) return NGX_DECLINED;
+        send_answer(r, d);
+        return NGX_DONE;
+    }
+
+    // A client that leaves is seen while the request waits
+    d->waits = 1;
+    r->read_event_handler = ngx_http_test_reading;
+    r->write_event_handler = wait_for_head;
+    if (read->ready) {
+        ngx_post_event(read, &ngx_posted_events);
+    } else if (ngx_handle_read_event(read, 0) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+#if (NGX_HTTP_V3)
+    if (r->connection->quic != NULL && ngx_handle_write_event(r->connection->write, 0) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+#endif
+    return NGX_AGAIN;
+}
+
+ngx_int_t
+ngx_cp_decider_header_filter(ngx_http_request_t *r)
+{
+    Decision *d = r == r->main ? find_decision(r) : NULL;
+
+    if (d == NULL || !d->answer_due) return ngx_http_next_response_header_filter(r);
+    d->answer_due = 0;
+    return ngx_cp_decider_write_answer(r, &d->answer);
+}

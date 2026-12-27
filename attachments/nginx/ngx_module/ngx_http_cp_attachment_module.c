@@ -29,6 +29,7 @@
 #include "ngx_cp_initializer.h"
 #include "ngx_http_cp_attachment_module.h"
 #include "ngx_cp_observer.h"
+#include "ngx_cp_decider.h"
 #include "nano_attachment_common.h"
 
 extern ngx_uint_t current_config_version; ///< NGINX configuration version.
@@ -68,6 +69,33 @@ static char * ngx_cp_attachment_set_num_workers_conf(ngx_conf_t *cf, ngx_command
 /// @return NGX_CONF_OK, or the text of the error.
 ///
 static char * ngx_cp_attachment_set_observer_socket(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+
+///
+/// @brief Sets the path of the socket of the oas-agent that decides.
+/// @param[in, out] cf NGINX configuration.
+/// @param[in, out] cmd NGINX command.
+/// @param[in, out] conf NGINX CP configuration.
+/// @return NGX_CONF_OK, or the text of the error.
+///
+static char * ngx_cp_attachment_set_agent_socket(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+
+///
+/// @brief Sets the time that oas-agent has for a step.
+/// @param[in, out] cf NGINX configuration.
+/// @param[in, out] cmd NGINX command.
+/// @param[in, out] conf NGINX CP configuration.
+/// @return NGX_CONF_OK, or the text of the error.
+///
+static char * ngx_cp_attachment_set_agent_timeout(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+
+///
+/// @brief Sets the engine of a location, and notes in the main configuration that oas-agent is used.
+/// @param[in, out] cf NGINX configuration.
+/// @param[in, out] cmd NGINX command.
+/// @param[in, out] conf NGINX CP configuration.
+/// @return NGX_CONF_OK, or the text of the error.
+///
+static char * ngx_cp_attachment_set_engine(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 
 ///
 /// @brief Inits NGINX CP attachment.
@@ -121,6 +149,20 @@ static ngx_connection_t  dumb_connection;
 static ngx_msec_t keep_alive_interval_msec = 0;
 static ngx_msec_t timer_interval_msec = 10000;
 
+/// The values of waf_engine.
+static ngx_conf_enum_t ngx_cp_attachment_engines[] = {
+    { ngx_string("cpp"), NGX_CP_ENGINE_CPP },
+    { ngx_string("rust"), NGX_CP_ENGINE_RUST },
+    { ngx_null_string, 0 }
+};
+
+/// The values of waf_agent_down.
+static ngx_conf_enum_t ngx_cp_attachment_agent_down[] = {
+    { ngx_string("pass"), NGX_CP_AGENT_DOWN_PASS },
+    { ngx_string("block"), NGX_CP_AGENT_DOWN_BLOCK },
+    { ngx_null_string, 0 }
+};
+
 /// NGINX CP attachment command array.
 static ngx_command_t ngx_cp_attachment_commands[] = {
     {
@@ -162,6 +204,38 @@ static ngx_command_t ngx_cp_attachment_commands[] = {
         NGX_HTTP_LOC_CONF_OFFSET,
         offsetof(ngx_cp_attachment_conf_t, observer),
         NULL
+    },
+    {
+        ngx_string("waf_agent_socket"),
+        NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
+        ngx_cp_attachment_set_agent_socket,
+        NGX_HTTP_MAIN_CONF_OFFSET,
+        0,
+        NULL
+    },
+    {
+        ngx_string("waf_agent_timeout"),
+        NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1,
+        ngx_cp_attachment_set_agent_timeout,
+        NGX_HTTP_MAIN_CONF_OFFSET,
+        0,
+        NULL
+    },
+    {
+        ngx_string("waf_engine"),
+        NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+        ngx_cp_attachment_set_engine,
+        NGX_HTTP_LOC_CONF_OFFSET,
+        offsetof(ngx_cp_attachment_conf_t, engine),
+        &ngx_cp_attachment_engines
+    },
+    {
+        ngx_string("waf_agent_down"),
+        NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+        ngx_conf_set_enum_slot,
+        NGX_HTTP_LOC_CONF_OFFSET,
+        offsetof(ngx_cp_attachment_conf_t, agent_down),
+        &ngx_cp_attachment_agent_down
     },
 #ifdef NGINX_ASYNC_SUPPORTED
     {
@@ -244,6 +318,27 @@ ngx_cp_attachment_set_num_workers_conf(ngx_conf_t *cf, ngx_command_t *cmd, void 
     return NGX_CONF_OK;
 }
 
+#ifndef NGINX_ASYNC_SUPPORTED
+///
+/// @brief Sets the path of a socket.
+/// @param[in] cf NGINX configuration.
+/// @param[in, out] path The path in the configuration of the module.
+/// @return NGX_CONF_OK, or the text of the error.
+///
+static char *
+ngx_cp_attachment_set_socket(ngx_conf_t *cf, ngx_str_t *path)
+{
+    ngx_str_t *value = cf->args->elts;
+
+    if (path->data != NULL) return "is duplicate";
+    if (value[1].len == 0 || value[1].data[0] != '/') return "needs an absolute path";
+    if (value[1].len >= sizeof(attachment_server.sun_path)) return "has a path that is too long";
+
+    *path = value[1];
+    return NGX_CONF_OK;
+}
+#endif
+
 static char *
 ngx_cp_attachment_set_observer_socket(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
@@ -254,15 +349,52 @@ ngx_cp_attachment_set_observer_socket(ngx_conf_t *cf, ngx_command_t *cmd, void *
     return "is not available in a module with the asynchronous mode";
 #else
     ngx_cp_attachment_conf_t *ccf = conf;
-    ngx_str_t *value = cf->args->elts;
 
-    if (ccf->observer_socket.data != NULL) return "is duplicate";
-    if (value[1].len == 0 || value[1].data[0] != '/') return "needs an absolute path";
-    if (value[1].len >= sizeof(attachment_server.sun_path)) return "has a path that is too long";
-
-    ccf->observer_socket = value[1];
-    return NGX_CONF_OK;
+    return ngx_cp_attachment_set_socket(cf, &ccf->observer_socket);
 #endif
+}
+
+static char *
+ngx_cp_attachment_set_agent_socket(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    (void) cmd;
+#ifdef NGINX_ASYNC_SUPPORTED
+    (void) cf;
+    (void) conf;
+    return "is not available in a module with the asynchronous mode";
+#else
+    ngx_cp_attachment_conf_t *ccf = conf;
+
+    return ngx_cp_attachment_set_socket(cf, &ccf->agent_socket);
+#endif
+}
+
+static char *
+ngx_cp_attachment_set_agent_timeout(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    (void) cmd;
+    ngx_cp_attachment_conf_t *ccf = conf;
+    ngx_str_t *value = cf->args->elts;
+    ngx_int_t time;
+
+    if (ccf->agent_timeout != 0) return "is duplicate";
+    time = ngx_parse_time(&value[1], 0);
+    if (time == NGX_ERROR) return "invalid value";
+    if (time < 100 || time > 60000) return "needs a time from 100ms to 60s";
+
+    ccf->agent_timeout = (ngx_msec_t) time;
+    return NGX_CONF_OK;
+}
+
+static char *
+ngx_cp_attachment_set_engine(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_cp_attachment_conf_t *ccf = conf;
+    ngx_cp_attachment_conf_t *main_conf = ngx_http_conf_get_module_main_conf(cf, ngx_http_cp_attachment_module);
+    char *result = ngx_conf_set_enum_slot(cf, cmd, conf);
+
+    if (result == NGX_CONF_OK && ccf->engine == NGX_CP_ENGINE_RUST) main_conf->uses_rust = 1;
+    return result;
 }
 
 static void *
@@ -288,6 +420,8 @@ ngx_cp_attachment_create_conf(ngx_conf_t *conf)
     module_conf->async_mode = NGX_CONF_UNSET;
 #endif
     module_conf->observer = NGX_CONF_UNSET;
+    module_conf->engine = NGX_CONF_UNSET_UINT;
+    module_conf->agent_down = NGX_CONF_UNSET_UINT;
     ngx_str_null(&module_conf->waf_tag);
     write_dbg(DBG_LEVEL_DEBUG, "Successfully created attachment module configuration");
     return module_conf;
@@ -374,7 +508,6 @@ is_ngx_cp_async_mode_enabled_for_request(ngx_http_request_t *request)
 static char *
 ngx_cp_attachment_merge_conf(ngx_conf_t *configure, void *curr, void *next)
 {
-    (void)configure;
     ngx_cp_attachment_conf_t *prev = curr;
     ngx_cp_attachment_conf_t *conf = next;
 
@@ -385,6 +518,20 @@ ngx_cp_attachment_merge_conf(ngx_conf_t *configure, void *curr, void *next)
 #endif
     ngx_conf_merge_value(conf->observer, prev->observer, 0);
     ngx_conf_merge_str_value(conf->waf_tag, prev->waf_tag, "");
+    ngx_conf_merge_uint_value(conf->engine, prev->engine, NGX_CP_ENGINE_CPP);
+    ngx_conf_merge_uint_value(conf->agent_down, prev->agent_down, NGX_CP_AGENT_DOWN_PASS);
+
+    // Once for a server or a location, and not again for each one inside of it
+    conf->is_warned = prev->is_warned;
+    if (conf->engine == NGX_CP_ENGINE_RUST && conf->enable == 0 && !conf->is_warned) {
+        ngx_conf_log_error(
+            NGX_LOG_WARN,
+            configure,
+            0,
+            "\"waf_engine rust\" has no effect with \"cp-nano-nginx-attachment off\""
+        );
+        conf->is_warned = 1;
+    }
 
     write_dbg(DBG_LEVEL_DEBUG, "Successfully set attachment module configuration in nginx configuration chain");
     return NGX_CONF_OK;
@@ -592,6 +739,7 @@ ngx_cp_attachment_init_worker(ngx_cycle_t *cycle)
 
     observer_conf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_cp_attachment_module);
     ngx_cp_observer_init_worker(cycle, observer_conf != NULL ? &observer_conf->observer_socket : NULL);
+    ngx_cp_decider_init_worker(cycle);
 
     return NGX_OK;
 }
@@ -617,6 +765,7 @@ ngx_cp_attachment_fini_worker(ngx_cycle_t *cycle)
     ngx_cp_async_cleanup();
 #endif
     ngx_cp_observer_fini_worker();
+    ngx_cp_decider_fini_worker();
 }
 
 static ngx_int_t
@@ -625,7 +774,14 @@ ngx_cp_attachment_init(ngx_conf_t *conf)
     ngx_http_handler_pt *handler;
     ngx_http_handler_pt *size_metrics_handler;
     ngx_http_core_main_conf_t *http_core_main_conf;
-    
+    ngx_cp_attachment_conf_t *main_conf = ngx_http_conf_get_module_main_conf(conf, ngx_http_cp_attachment_module);
+
+    if (main_conf->uses_rust && main_conf->agent_socket.len == 0) {
+        ngx_log_error(NGX_LOG_EMERG, conf->log, 0, "\"waf_engine rust\" needs \"waf_agent_socket\"");
+        return NGX_ERROR;
+    }
+    if (main_conf->agent_timeout == 0) main_conf->agent_timeout = 3000;
+
     write_dbg(DBG_LEVEL_DEBUG, "Setting the memory pool used in the current context");
     if (conf->pool == NULL) {
         write_dbg(

@@ -27,6 +27,12 @@ extern ngx_http_output_body_filter_pt ngx_http_next_response_body_filter; ///< N
 
 extern ngx_module_t ngx_http_cp_attachment_module; ///< NGINX Module.
 
+/// The values of waf_engine and waf_agent_down.
+#define NGX_CP_ENGINE_CPP 0
+#define NGX_CP_ENGINE_RUST 1
+#define NGX_CP_AGENT_DOWN_PASS 0
+#define NGX_CP_AGENT_DOWN_BLOCK 1
+
 typedef struct {
     ngx_flag_t enable; ///< Flags if the configuration enabled.
     ngx_int_t num_of_workers; ///< Number of workers.
@@ -35,6 +41,12 @@ typedef struct {
     ngx_flag_t async_mode; ///< Flags if async mode is enabled (default: true).
     ngx_flag_t observer; ///< Flags if copies of the requests go to oas-agent (default: false).
     ngx_str_t observer_socket; ///< Path of the socket of oas-agent, only in the main configuration.
+    ngx_uint_t engine; ///< Which agent decides about the requests (default: NGX_CP_ENGINE_CPP).
+    ngx_uint_t agent_down; ///< What happens without a verdict of oas-agent (default: NGX_CP_AGENT_DOWN_PASS).
+    ngx_flag_t is_warned; ///< There was a warning that the engine is not used here.
+    ngx_flag_t uses_rust; ///< A location names NGX_CP_ENGINE_RUST, only in the main configuration.
+    ngx_str_t agent_socket; ///< Path of the socket of the deciding oas-agent, only in the main configuration.
+    ngx_msec_t agent_timeout; ///< The time that oas-agent has for a step, only in the main configuration.
 } ngx_cp_attachment_conf_t;
 
 ///

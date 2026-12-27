@@ -315,10 +315,8 @@ write_counters(void)
     if (result == OBSERVER_BROKEN) end_connection(BROKEN_REASON);
 }
 
-/// @brief Checks the shared memory that the other side has sent, and maps it.
-/// @returns The memory, or NULL if anything is not as agreed.
-static void *
-map_memory(int fd)
+void *
+ngx_cp_observer_map(int fd, size_t bytes)
 {
     struct stat info;
     struct statfs file_system;
@@ -327,11 +325,11 @@ map_memory(int fd)
 
     // The size cannot change, all pages are there, and they are neither in a file on a disk nor huge
     if (seals < 0 || (seals & ALL_SEALS) != ALL_SEALS) return NULL;
-    if (fstat(fd, &info) != 0 || info.st_size < (off_t)OBSERVER_BYTES) return NULL;
+    if (fstat(fd, &info) != 0 || info.st_size < (off_t)bytes) return NULL;
     if (fstatfs(fd, &file_system) != 0 || file_system.f_type != TMPFS_MAGIC) return NULL;
     if ((off_t)info.st_blocks * 512 < info.st_size) return NULL;
 
-    memory = mmap(NULL, OBSERVER_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    memory = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     return memory == MAP_FAILED ? NULL : memory;
 }
 
@@ -370,7 +368,7 @@ receive_answer(void)
     }
     if (received == ANSWER_BYTES && count == 1 && !(message.msg_flags & MSG_CTRUNC) &&
         observer_check_answer(answer) == 0) {
-        memory = map_memory(descriptors[0]);
+        memory = ngx_cp_observer_map(descriptors[0], OBSERVER_BYTES);
     }
     for (i = 0; i < count; i++) close(descriptors[i]);
     if (memory == NULL) return NGX_ERROR;
