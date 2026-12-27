@@ -125,10 +125,13 @@ class Peer(Container):
                          "--entrypoint", "/peer", command=command)
         until(30, "the peer starts", lambda: "ready" in self.read())
 
-    def messages(self):
+    def messages(self, only=None):
+        """All messages, or only those of a kind"""
         result = []
         for line in self.read("out").split("\n")[:-1]:
             at, connection, session, kind, *rest = line.split(" ")
+            if only not in (None, kind):
+                continue
             pairs = [part.split("=", 1) for part in rest]
             headers = [v.split(":", 1) for k, v in pairs if k == "header"]
             result.append(Message(int(at), int(connection), int(session), kind, dict(pairs), headers))
@@ -165,7 +168,7 @@ class Peer(Container):
     def counters(self):
         """The sum of the last counters of each worker"""
         processes = self.began()
-        last = {processes[m.connection]: m.fields for m in self.messages() if m.kind == COUNTERS}
+        last = {processes[m.connection]: m.fields for m in self.messages(COUNTERS)}
         return {name: sum(int(fields[name]) for fields in last.values()) for name in ("sessions", "open", *COUNTED)}
 
 def kinds(session):
@@ -356,10 +359,11 @@ class Body:
                 file.write(content)
             os.chmod(file.name, 0o644)
         inside = f"/data/{Body.count}"
-        whole = f"for i in $(seq {-(-self.size // len(CHUNK))}); do cat /data/chunk; done | head -c {self.size}"
+        # head of this container is slow, so it only makes the last part
+        whole = f"for i in $(seq {self.size // len(CHUNK)}); do cat /data/chunk; done; head -c {self.size % len(CHUNK)} /data/chunk"
         if self.pieces > 1:
             step = -(-self.size // self.pieces)
-            whole = f"{whole} > /tmp/{Body.count}; for i in $(seq 0 {self.pieces - 1}); do " \
+            whole = f"{{ {whole}; }} > /tmp/{Body.count}; for i in $(seq 0 {self.pieces - 1}); do " \
                     f"dd if=/tmp/{Body.count} bs={step} skip=$i count=1; sleep {self.pause}; done"
         return f"{{ cat {inside}.begin; {whole}; cat {inside}.end; sleep {self.pause_at_end}; }}"
 
@@ -1369,6 +1373,16 @@ def the_ring_is_full_for_a_while():
         session, = setup.peer.finished(f"/full/{i}")
         check(body_of(session) == (body.length, body.crc()) == behind_got(f"/full/{i}")[0][::2], "upload", i, "is not the same")
     setup.finish_with(passed=3, blocked=100)
+    setup.remove()
+    # Longer than the time of a step, although other sessions get their verdicts
+    setup = Setup(bodies(timeout="1s"))
+    answers = together(setup.nginx.upload, [("1", f"/{mode}/longer/{mode}", GO + "rest=3000; at=5000000", body) for mode in ("on", "off")])
+    check([a[0] for a in answers] == [200] * 2, "the statuses are", [a[0] for a in answers])
+    for mode in "on", "off":
+        check(behind_got(f"/longer/{mode}") == [(body.length, 1, body.crc())], "the server got", behind_got(f"/longer/{mode}"))
+        session, = setup.peer.finished(f"/longer/{mode}")
+        check(done(session)[:2] == (2, 0), "done is", done(session))
+    setup.finish_with(down_full=2)
 
 def memory_of(nginx, name="VmRSS"):
     """The memory of the only worker in KiB"""
@@ -1447,10 +1461,10 @@ def large_uploads_arrive_unchanged():
                 setup.remove()
 
 def measure_uploads():
-    """1 GiB with and without the module. DELAY in the environment is a time in ms for each packet on the line of HTTP/2"""
+    """1 GiB with and without the module, and 64 MiB on a line with a delay. The middle one of three runs counts"""
     print("  protocol buffering body       MiB/s without, with; highest memory of the worker in MiB without, with")
     for protocol, delay in [("1", 0), ("2", 0), ("2", 30)]:
-        size = 1 << (28 if delay else 30)
+        size = 1 << (26 if delay else 30)
         for mode in "on", "off":
             for name, peer, body in ("put", "early=pass; at=65536", Body(size=size)), ("multipart", "", multipart(size)):
                 results = []
@@ -1465,7 +1479,8 @@ def measure_uploads():
                     speeds = []
                     for i in range(3):
                         command = shlex.join(["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code} %{speed_upload}", *same,
-                                              "-H", f"X-Peer: {GO}{peer}", "-H", f"Content-Length: {body.length}", "-T", "-",
+                                              "-H", f"X-Peer: {GO}{peer}", "-H", f"Content-Length: {body.length}",
+                                              "-H", "Transfer-Encoding:", "-T", "-",
                                               f"{url}/{mode}/measure/{i}"])
                         out = docker("exec", setup.nginx.curl_container, "sh", "-c", f"{body.shell()} | {command}", timeout=600).stdout
                         check(out.startswith("200 "), "curl gives", out)
