@@ -88,6 +88,13 @@ end_connection(const char *reason)
     pthread_setcancelstate(state, NULL);
 }
 
+/// @brief Checks after a call that does not wait if it only could do nothing now. A signal is no error of the connection.
+static ngx_flag_t
+is_nothing_now(void)
+{
+    return errno == EAGAIN || errno == EINTR;
+}
+
 /// @brief Tells the other side to look into the ring. The value is not used there.
 /// @param[in] session_id Session's Id.
 static void
@@ -95,7 +102,7 @@ wake(uint32_t session_id)
 {
     ssize_t sent = send(peer.fd, &session_id, sizeof(session_id), MSG_DONTWAIT | MSG_NOSIGNAL);
 
-    if (sent == (ssize_t)sizeof(session_id) || (sent < 0 && errno == EAGAIN)) return;
+    if (sent == (ssize_t)sizeof(session_id) || (sent < 0 && is_nothing_now())) return;
     end_connection("oas-agent cannot be woken");
 }
 
@@ -353,7 +360,7 @@ receive_answer(void)
     message.msg_control = &control;
     message.msg_controllen = sizeof(control);
     received = recvmsg(peer.fd, &message, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
-    if (received < 0) return errno == EAGAIN ? NGX_AGAIN : NGX_ERROR;
+    if (received < 0) return is_nothing_now() ? NGX_AGAIN : NGX_ERROR;
 
     // All descriptors are in one header, and the socket is not set to give any other
     header = CMSG_FIRSTHDR(&message);
@@ -410,7 +417,7 @@ advance_connection(void)
 
     if (peer.number != 0) {
         // The other side never sends anything after its answer
-        if (recv(peer.fd, &byte, 1, MSG_DONTWAIT) >= 0 || errno != EAGAIN) {
+        if (recv(peer.fd, &byte, 1, MSG_DONTWAIT) >= 0 || !is_nothing_now()) {
             end_connection("oas-agent has closed it");
         } else if (memcmp(&counters, &written_counters, sizeof(counters)) != 0) {
             write_counters();
@@ -450,6 +457,7 @@ ngx_cp_observer_init_worker(ngx_cycle_t *cycle, ngx_str_t *socket_path)
     if (socket_path == NULL || socket_path->len == 0 || socket_path->len >= sizeof(address.sun_path)) return;
 
     memcpy(address.sun_path, socket_path->data, socket_path->len);
+    address.sun_path[socket_path->len] = '\0';
     address.sun_family = AF_UNIX;
 
     timer_connection.fd = (ngx_socket_t)-1;

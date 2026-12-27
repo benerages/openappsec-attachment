@@ -30,9 +30,11 @@ trap clean EXIT
 trap 'exit 1' INT TERM
 
 cc -std=c11 -Wall -Wextra -Werror -O2 -static "$here/peer.c" "$here/../../ngx_cp_observer_ring.c" -o "$dir/peer"
-# This one works in nginx with any libc, so it is linked with none
+# These two work in nginx with any libc, so they are linked with none
 cc -std=c11 -Wall -Wextra -Werror -O2 -ffreestanding -fno-stack-protector -fPIC -shared -nostdlib \
   -I "$here/../../../../../core/include/attachments" "$here/../module/replies.c" -o "$dir/replies.so"
+cc -std=c11 -Wall -Wextra -Werror -O2 -ffreestanding -fno-stack-protector -fPIC -shared -nostdlib \
+  "$here/interrupt.c" -o "$dir/interrupt.so"
 docker network create --label "$label" "$label" >/dev/null
 
 cat > "$dir/driver.py" <<'EOF2'
@@ -360,7 +362,7 @@ http {{
 """
 
 class Nginx(Container):
-    def __init__(self, folder, conf, configuration="waiting", image=None, replies=False):
+    def __init__(self, folder, conf, configuration="waiting", image=None, library=None):
         path = os.path.join(folder, "nginx.conf")
         with open(path, "w") as file:
             file.write(conf)
@@ -368,7 +370,7 @@ class Nginx(Container):
         super().__init__(
             "nginx", image or NGINX_IMAGE, "-p", "127.0.0.1::80", "-v", f"{agent(configuration).volume}:/dev/shm",
             "-v", f"{path}:/etc/nginx/nginx.conf:ro", "-v", f"{folder}:/observer", *report_options(),
-            *(["-v", f"{DIR}/replies.so:/replies.so:ro", "-e", "LD_PRELOAD=/replies.so"] if replies else []),
+            *(["-v", f"{DIR}/{library}:/{library}:ro", "-e", f"LD_PRELOAD=/{library}"] if library else []),
             memory=NGINX_MEMORY)
         address = until(30, "nginx starts", lambda: docker("port", self.name, "80", fails=True).stdout)
         self.port = int(address.split("\n")[0].rsplit(":", 1)[1])
@@ -430,14 +432,16 @@ class Setup:
     """A new peer and a new nginx"""
     count = 0
 
-    def __init__(self, conf=None, mode="read", agent="waiting", image=None, wait=True, replies=False):
+    def __init__(self, conf=None, mode="read", agent="waiting", image=None, wait=True, replies=False,
+                 library=None):
         Setup.count += 1
         self.marks = 0
         self.folder = os.path.join(DIR, f"case{Setup.count}")
         os.mkdir(self.folder)
         os.chmod(self.folder, 0o755)
         self.peer = Peer(self.folder, mode)
-        self.nginx = Nginx(self.folder, conf or configuration(), agent, image, replies)
+        self.nginx = Nginx(self.folder, conf or configuration(), agent, image,
+                           "replies.so" if replies else library)
         current.append(self)
         if wait:
             self.nginx.wait_for_agent()
@@ -701,6 +705,17 @@ def only_workers_connect():
     time.sleep(7)
     began = setup.peer.began()
     check(sorted(b[1:3] for b in began) == [(0, 2), (1, 2)], "the connections are", began)
+
+def an_interrupted_call_keeps_the_connection():
+    setup = Setup(library="interrupt.so")
+    for i in range(10):
+        check(setup.nginx.try_status(f"/interrupted/{i}") == 200, "there is no answer")
+    setup.peer.finished("/interrupted/", 10)
+    # The timer looks at the connection every 5 seconds
+    time.sleep(11)
+    setup.settled()
+    check(len(setup.peer.began()) == 1, "the connections are", setup.peer.began())
+    check("has ended" not in setup.nginx.read(), "a connection has ended")
 
 def waf_observer_off_in_a_location():
     more = f"location /quiet {{ waf_observer off; {BEHIND} }} location /inherited {{ waf_tag lab; {BEHIND} }}"
@@ -1582,6 +1597,7 @@ CASES = [
     internal_redirect_gives_two_sessions, a_request_without_an_agent_is_counted,
     a_request_over_the_limit_is_counted,
     counters_arrive_after_a_full_ring, a_block_of_the_response_has_flag_8, only_workers_connect,
+    an_interrupted_call_keeps_the_connection,
     waf_observer_off_in_a_location, wrong_directives_are_refused, answers_do_not_change,
     a_stopped_reader_does_not_block, a_cancelled_thread_leaves_the_ring_usable, reload_and_kill, http2_and_slow_body,
     large_buffers_arrive_in_pieces, the_last_piece_is_examined, an_answer_between_two_pieces_ends_the_examination,

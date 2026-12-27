@@ -178,7 +178,8 @@ jobs:
           - name: connection
             cases: >-
               a_request_without_an_agent_is_counted a_request_over_the_limit_is_counted
-              counters_arrive_after_a_full_ring only_workers_connect waf_observer_off_in_a_location
+              counters_arrive_after_a_full_ring only_workers_connect an_interrupted_call_keeps_the_connection
+              waf_observer_off_in_a_location
               wrong_directives_are_refused a_stopped_reader_does_not_block
               a_cancelled_thread_leaves_the_ring_usable reload_and_kill
               an_answer_after_the_time_limit an_answer_of_its_own
