@@ -9,6 +9,8 @@
 ///       stop=MS         does not read for so long after the greeting, but shows every 100 ms that it is there
 ///       close=N         ends each connection after N messages
 ///       slow-greeting   answers the greeting after 1.5 s and in two parts
+///       two-parts       answers the greeting in two parts, one directly after the other
+///       more-descriptors  the same, and the second part has descriptors as well
 ///       old             knows only version 1
 ///       later           has no policy in the first 3 s
 ///       one-descriptor  leaves out the second ring
@@ -44,10 +46,10 @@
 #define ALL_SEALS (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)
 #define NEVER INT64_MAX
 
-typedef enum { ANSWER, SILENT, STOP, CLOSE, SLOW_GREETING, OLD, LATER, ONE_DESCRIPTOR, MODES } Mode;
+typedef enum { ANSWER, SILENT, STOP, CLOSE, SLOW_GREETING, TWO_PARTS, MORE_DESCRIPTORS, OLD, LATER, ONE_DESCRIPTOR, MODES } Mode;
 
 static const char *const mode_names[MODES] = {
-    "answer", "silent", "stop", "close", "slow-greeting", "old", "later", "one-descriptor"
+    "answer", "silent", "stop", "close", "slow-greeting", "two-parts", "more-descriptors", "old", "later", "one-descriptor"
 };
 
 typedef struct {
@@ -610,7 +612,8 @@ answer_greeting(Connection *connection)
     unsigned char refused[16] = { 'O', 'A', 'S', 'R', 2, 0, 4 };
     int descriptors[2];
     int count = mode == ONE_DESCRIPTOR ? 1 : 2;
-    struct iovec part = { ready, mode == SLOW_GREETING ? 10 : sizeof(ready) };
+    int is_split = mode == SLOW_GREETING || mode == TWO_PARTS || mode == MORE_DESCRIPTORS;
+    struct iovec part = { ready, is_split ? 10 : sizeof(ready) };
     union { struct cmsghdr header; char bytes[CMSG_SPACE(2 * sizeof(int))]; } control;
     struct msghdr data = { .msg_iov = &part, .msg_iovlen = 1 };
     struct cmsghdr *header;
@@ -641,9 +644,11 @@ answer_greeting(Connection *connection)
     if (sendmsg(connection->fd, &data, MSG_NOSIGNAL) != (ssize_t)part.iov_len) {
         fprintf(stderr, "connection %u: the answer was not sent\n", connection->number);
     }
-    if (mode == SLOW_GREETING) {
-        usleep(100 * 1000);
-        send(connection->fd, ready + part.iov_len, sizeof(ready) - part.iov_len, MSG_NOSIGNAL);
+    if (is_split) {
+        if (mode == SLOW_GREETING) usleep(100 * 1000);
+        part = (struct iovec) { ready + part.iov_len, sizeof(ready) - part.iov_len };
+        if (mode != MORE_DESCRIPTORS) data.msg_controllen = 0;
+        sendmsg(connection->fd, &data, MSG_NOSIGNAL);
     }
     close(descriptors[0]);
     close(descriptors[1]);

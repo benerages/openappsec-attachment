@@ -464,6 +464,12 @@ handle_notice(ngx_event_t *event)
     if (read_verdicts() != NGX_ERROR) end_connection("oas-agent has closed it");
 }
 
+static void
+close_descriptors(void)
+{
+    while (peer.descriptor_count > 0) close(peer.descriptors[--peer.descriptor_count]);
+}
+
 /// @brief Reads what is there of the answer to the greeting. The descriptors come with its first bytes.
 /// @returns NGX_OK if the connection stands, NGX_AGAIN if bytes are missing, or NGX_ERROR.
 static ngx_int_t
@@ -478,6 +484,7 @@ receive_answer(void)
     struct msghdr message;
     struct cmsghdr *header;
     ngx_uint_t count;
+    ngx_flag_t is_first;
     ssize_t received;
     int status;
 
@@ -492,14 +499,18 @@ receive_answer(void)
     header = CMSG_FIRSTHDR(&message);
     if (header != NULL && header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS) {
         count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        // The kernel gives not more than there is place for. A second group is not as agreed.
-        if (peer.descriptor_count > 0 || count > MAX_DESCRIPTORS) return NGX_ERROR;
+        // The kernel gives not more than there is place for. Another group is not as agreed: it takes the place of the
+        // one before, so that all are closed.
+        is_first = peer.descriptor_count == 0;
+        close_descriptors();
         memcpy(peer.descriptors, CMSG_DATA(header), count * sizeof(int));
         peer.descriptor_count = count;
+        if (!is_first) return NGX_ERROR;
     }
     if (received == 0 || (message.msg_flags & MSG_CTRUNC)) return NGX_ERROR;
     peer.answered += (size_t)received;
-    if (peer.answered < wanted) return NGX_AGAIN;
+    // A read ends behind the descriptors, and no further event comes for bytes that are there already
+    if (peer.answered < wanted) return receive_answer();
 
     status = decider_check_answer(peer.answer, wanted);
     if (status == 1 && !is_old_logged) {
@@ -515,12 +526,6 @@ receive_answer(void)
     if (peer.there == NULL || peer.back == NULL) return NGX_ERROR;
     if (observer_ring_init(&peer.to_agent, peer.there, OBSERVER_BYTES, OBSERVER_SEGMENTS) != 0) return NGX_ERROR;
     return decider_ring_init(&peer.from_agent, peer.back, DECIDER_BYTES, DECIDER_SEGMENTS) == 0 ? NGX_OK : NGX_ERROR;
-}
-
-static void
-close_descriptors(void)
-{
-    while (peer.descriptor_count > 0) close(peer.descriptors[--peer.descriptor_count]);
 }
 
 /// @brief The connection stands: the counters go first, then what has waited for it.
@@ -739,8 +744,9 @@ handle_wake(ngx_event_t *event)
     ngx_http_request_t *r = d->request;
     ngx_connection_t *c = r->connection;
 
+    // An event of the client can have been faster
+    if (!d->waits) return;
     ngx_http_set_log_request(c->log, r);
-    if (r->done) return;
     r->write_event_handler(r);
     // The request can be gone here
     ngx_http_run_posted_requests(c);
@@ -799,13 +805,19 @@ ngx_cp_decider_release(ngx_http_request_t *r)
     if (d != NULL && d->active) end_pass(d, r->err_status);
 }
 
+/// @brief Checks if the client has announced a body. Without one, nginx never sets the rest in r->request_body.
+static ngx_flag_t
+is_body_announced(const ngx_http_request_t *r)
+{
+    return r->headers_in.chunked || r->headers_in.content_length_n > 0;
+}
+
 /// @brief Checks if a body follows, or is still there after an internal redirect.
 static ngx_flag_t
 has_body(const ngx_http_request_t *r)
 {
-    if (r->discard_body) return 0;
-    if (r->request_body != NULL) return r->request_body->bufs != NULL || r->request_body->rest != 0;
-    return r->headers_in.chunked || r->headers_in.content_length_n > 0;
+    if (r->discard_body || !is_body_announced(r)) return 0;
+    return r->request_body == NULL || r->request_body->bufs != NULL || r->request_body->rest != 0;
 }
 
 /// @brief Gives the status for a request with a URI or a header that is too long to be examined, or 0.
@@ -891,7 +903,7 @@ send_answer(ngx_http_request_t *r, Decision *d)
     }
     d->answer_due = 1;
     r->error_page = 1; // so nginx does not look for another page
-    if (r->request_body != NULL && (r->request_body->rest != 0 || r->reading_body)) {
+    if (r->request_body != NULL && is_body_announced(r) && (r->request_body->rest != 0 || r->reading_body)) {
         r->keepalive = 0;
         r->lingering_close = 1;
     }
@@ -967,7 +979,6 @@ ngx_cp_decider_handler(ngx_http_request_t *r)
     }
 
     // A client that leaves is seen while the request waits
-    d->waits = 1;
     r->read_event_handler = ngx_http_test_reading;
     r->write_event_handler = wait_for_head;
     if (read->ready) {
@@ -980,6 +991,7 @@ ngx_cp_decider_handler(ngx_http_request_t *r)
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 #endif
+    d->waits = 1;
     return NGX_AGAIN;
 }
 

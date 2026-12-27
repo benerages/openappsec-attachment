@@ -285,6 +285,11 @@ def read_answer(s):
             break
     return split_answer(data)
 
+def ask_again(s, path, peer):
+    """One request on a connection that stays open"""
+    s.sendall(f"GET {path} HTTP/1.1\r\nHost: a.example.com\r\nX-Peer: {peer}\r\n\r\n".encode())
+    return read_answer(s)
+
 def split_answer(data):
     head, separator, content = data.partition(b"\r\n\r\n")
     check(separator, "there is no answer:", data)
@@ -659,7 +664,9 @@ def a_further_pass_is_a_session():
         location @again {{ {RUST} rewrite ^ /again/$uri break; {BEHIND} }}
         location /away/ {{ {RUST} try_files /none @cpp; }}
         location @cpp {{ cp-nano-nginx-attachment off; {BEHIND} }}
-        location /here/ {{ cp-nano-nginx-attachment off; try_files /none @again; }}"""))
+        location /here/ {{ cp-nano-nginx-attachment off; try_files /none @again; }}
+        location /failed/ {{ {RUST} proxy_pass http://127.0.0.1:1; error_page 502 = @again; }}
+        location /late/ {{ cp-nano-nginx-attachment off; proxy_pass http://127.0.0.1:1; error_page 502 = @again; }}"""))
     check(setup.nginx.request("/twice/1", "head=pass")[0] == 200, "it does not pass")
     first, second = setup.peer.finished("/twice/1", 2)
     check([s[0].fields["flags"] for s in (first, second)] == ["0", "1"], "the starts are", first[0], second[0])
@@ -671,7 +678,26 @@ def a_further_pass_is_a_session():
     check(setup.nginx.request("/away/", "head=pass")[0] == 200, "it does not pass")
     check(done(setup.peer.finished("/away/")[0]) == (ENDED, 1, 0), "the session does not end before the other engine")
     check(setup.nginx.request("/here/", "head=block")[0] == 403, "a location behind another engine is not examined")
-    setup.finish_with(passed=3, blocked=2)
+    # The first pass has looked for a body, and there was none
+    status = setup.nginx.request("/failed/", "head=go; end=pass")[0]
+    sessions = setup.peer.finished("/failed/", 2)
+    check(status == 200 and [s[0].fields["flags"] for s in sessions] == ["0", "1"], "the status is", status, sessions)
+    with setup.nginx.connect() as s:
+        for i in range(2):
+            check(ask_again(s, "/late/", "head=block")[0] == 403, "it is not blocked")
+    setup.finish_with(passed=5, blocked=4)
+
+def a_pass_after_the_answer_ends():
+    setup = Setup(configuration(more=f"""
+        location /then/ {{ {RUST} {BEHIND} post_action @then; }}
+        location @then {{ {RUST} rewrite ^ /after/$uri break; {BEHIND} }}"""))
+    for peer, status in (("head=pass", 200), ("head=block", 403)):
+        with setup.nginx.connect(5) as s:
+            for i in range(2):
+                check(ask_again(s, f"/then/{status}/{i}", peer)[0] == status, "the status of", peer, i)
+            setup.peer.finished(f"/then/{status}/", 4)
+    check(behind_saw("/after//then/200/0"), "the second pass is not at the server")
+    setup.finish_with(passed=4, blocked=4)
 
 def new_requests_wait_for_the_greeting():
     setup = Setup(mode="slow-greeting")
@@ -683,6 +709,14 @@ def new_requests_wait_for_the_greeting():
     setup = Setup(configuration(timeout="500ms"), mode="slow-greeting")
     answers = together(setup.nginx.request, [(f"/new/{i}", "head=block") for i in range(10)])
     check([answer[0] for answer in answers] == [200] * 10, "the statuses are", [a[0] for a in answers])
+    setup.remove()
+    # Both parts can be there before the worker reads the first one
+    for _ in range(5):
+        setup = Setup(configuration(workers=2), mode="two-parts")
+        check(setup.nginx.request("/x", "head=block")[0] == 403, "it is not blocked")
+        time.sleep(3.5)
+        check(len(setup.peer.began()) == 2, "there are", len(setup.peer.began()), "connections")
+        setup.remove()
 
 def a_reload_keeps_the_waiting_requests():
     setup = Setup(mode="slow-greeting")
@@ -764,6 +798,11 @@ def an_answer_that_is_not_valid_ends_the_connection():
     setup = Setup(configuration(timeout="1s"), mode="one-descriptor")
     check(setup.nginx.request("/x", "head=block")[0] == 200, "it does not pass")
     until(10, "it tries again", lambda: len(setup.peer.began()) >= 4)
+    setup.remove()
+    setup = Setup(configuration(timeout="1s"), mode="more-descriptors")
+    until(20, "it tries again", lambda: len(setup.peer.began()) >= 8)
+    links = [link for link in descriptors(setup.nginx) if "memfd" in link]
+    check(len(links) <= 2, "the worker keeps", links)
 
 def many_verdicts_at_once():
     setup = Setup(configuration(connections=2048, timeout="10s"))
@@ -800,6 +839,12 @@ def rust_sites_need_no_cpp_agent():
     check(not setup.peer.sessions("/cpp/"), "the peer has a request of the C++ agent")
     setup.finish_with(blocked=20, passed=20)
 
+def descriptors(nginx):
+    """What the only worker has open"""
+    worker, = nginx.workers()
+    return docker("exec", "--privileged", nginx.name, "sh", "-c",
+                  f"for f in /proc/{worker}/fd/*; do readlink $f; done").stdout.split("\n")
+
 def without_the_engine_nothing_is_opened():
     found = []
     for http in ("", "waf_agent_down block;"):
@@ -809,9 +854,7 @@ def without_the_engine_nothing_is_opened():
         setup = Setup(conf)
         check(setup.nginx.request("/x")[0] == 200, "it does not pass")
         time.sleep(1)
-        worker, = setup.nginx.workers()
-        links = docker("exec", "--privileged", setup.nginx.name, "sh", "-c",
-                       f"for f in /proc/{worker}/fd/*; do readlink $f; done").stdout.split("\n")
+        links = descriptors(setup.nginx)
         found.append(sorted(re.sub(r"\d+", "N", link) for link in links if not link.startswith("/asan/")))
         check(not setup.peer.began(), "there is a connection to the peer")
         setup.remove()
@@ -830,7 +873,7 @@ CASES = [
     wrong_directives_are_refused, the_messages_have_their_fields, a_blocked_head_needs_no_body, each_form_over_each_protocol,
     a_request_without_a_body_takes_either_step, the_agent_is_not_there, a_silent_agent_costs_the_time_once,
     other_requests_go_on, too_long_is_refused, satisfy_any_does_not_skip_the_check, error_page_does_not_replace_the_answer,
-    a_further_pass_is_a_session, new_requests_wait_for_the_greeting, a_reload_keeps_the_waiting_requests,
+    a_further_pass_is_a_session, a_pass_after_the_answer_ends, new_requests_wait_for_the_greeting, a_reload_keeps_the_waiting_requests,
     an_old_worker_gives_its_place_back, a_client_that_leaves_frees_everything,
     an_answer_that_is_not_valid_ends_the_connection, many_verdicts_at_once, an_old_agent_is_logged_once,
     rust_sites_need_no_cpp_agent, without_the_engine_nothing_is_opened, the_numbers_add_up,
