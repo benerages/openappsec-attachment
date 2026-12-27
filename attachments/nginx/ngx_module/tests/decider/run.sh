@@ -1461,9 +1461,11 @@ def large_uploads_arrive_unchanged():
                 setup.remove()
 
 def measure_uploads():
-    """1 GiB with and without the module, and 64 MiB on a line with a delay. The middle one of three runs counts"""
+    """1 GiB with and without the module, and 64 MiB on a line with a delay. The middle one of RUNS in the environment
+    counts, 3 without it"""
+    runs = int(os.environ.get("RUNS", 3))
     print("  protocol buffering body       MiB/s without, with; highest memory of the worker in MiB without, with")
-    for protocol, delay in [("1", 0), ("2", 0), ("2", 30)]:
+    for protocol, delay in [(p, d) for p, d in (("1", 0), ("2", 0), ("2", 30)) if p in PROTOCOLS]:
         size = 1 << (26 if delay else 30)
         for mode in "on", "off":
             for name, peer, body in ("put", "early=pass; at=65536", Body(size=size)), ("multipart", "", multipart(size)):
@@ -1477,15 +1479,15 @@ def measure_uploads():
                                f"container:{setup.nginx.name}", "alpine:3", "sh", "-c", "apk add -q iproute2-tc && "
                                f"tc qdisc add dev lo root netem delay {delay // 2}ms limit 100000")
                     speeds = []
-                    for i in range(3):
+                    for i in range(runs):
                         command = shlex.join(["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code} %{speed_upload}", *same,
-                                              "-H", f"X-Peer: {GO}{peer}", "-H", f"Content-Length: {body.length}",
+                                              "-H", f"X-Peer: {GO}sum=0; {peer}", "-H", f"Content-Length: {body.length}",
                                               "-H", "Transfer-Encoding:", "-T", "-",
                                               f"{url}/{mode}/measure/{i}"])
                         out = docker("exec", setup.nginx.curl_container, "sh", "-c", f"{body.shell()} | {command}", timeout=600).stdout
                         check(out.startswith("200 "), "curl gives", out)
                         speeds.append(float(out.split()[1]) / (1 << 20))
-                    results.append((sorted(speeds)[1], memory_of(setup.nginx, "VmHWM") / 1024))
+                    results.append((sorted(speeds)[runs // 2], memory_of(setup.nginx, "VmHWM") / 1024))
                     setup.remove()
                 print(f"  HTTP/{protocol} {delay:2} ms {mode:3} {name:9} {results[0][0]:6.0f} {results[1][0]:6.0f} "
                       f"({100 * results[1][0] / results[0][0]:.0f} %)   {results[0][1]:.0f} {results[1][1]:.0f}", flush=True)

@@ -20,7 +20,7 @@
 /// For the body: clear=N clears up to N bytes, and more=MS after that time all that has come. Without it, everything is
 /// cleared at once. early=pass|block with at=N decides after N bytes; find=TEXT blocks if the text is anywhere in the
 /// body; later=MS waits before the verdict at the end; rest=MS with at=N does not read for so long after N bytes, but
-/// shows that it is there; leave=N ends the connection after N bytes.
+/// shows that it is there; leave=N ends the connection after N bytes; sum=0 makes no checksum, for measurements.
 ///
 /// Writes one line to stdout for each message, also for its own ones (kind 9001): milliseconds, number of the
 /// connection, session, kind in hexadecimal, fields as name=value. Lines about the connections go to stderr. On SOCKET2
@@ -457,7 +457,7 @@ take_piece(Session *session, const unsigned char *bytes, size_t length)
     size_t n;
 
     session->body += length;
-    session->crc = add_crc(session->crc, bytes, length);
+    if (option_number(session, "sum", 1) != 0) session->crc = add_crc(session->crc, bytes, length);
     if (text > 0) {
         n = length < sizeof(session->tail) ? length : sizeof(session->tail);
         memcpy(both, session->tail, session->tail_length);
