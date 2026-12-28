@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "ngx_cp_decider_message.h"
@@ -17,17 +18,51 @@
 
 #define PIECE_BYTES 32760 ///< With the 8 bytes in front, it fills exactly 8 segments.
 #define PIECE_PARTS 128
-#define BLOCK_BYTES (32 * 1024)
+#define BLOCK_BYTES (32 * 1024 - sizeof(void *)) ///< With the pointer in front, a block fills its pages.
+#define MAX_SPARE 128 ///< So many free blocks of a worker wait for the next bytes, whatever request they come from.
 #define MAX_BUSY (64 * 1024) ///< Bytes on the way to the server. With more of them, nginx stops reading.
 #define MAX_UNCLEARED (16 * 1024 * 1024 + 256 * 1024) ///< The highest limit of a policy, and some room.
+#define MAX_UNSENT (256 * 1024) ///< Bytes for which the ring had no room. With more of them, nginx stops reading.
 #define KEPT_BACK 1024 ///< With a known length, the server never has all bytes before the verdict.
 
 #define OWN_TAG ((ngx_buf_tag_t)&ngx_cp_decider_body_filter)
 
+/// Each has pages of its own, so that these go back to the system at once, whatever else the worker has in its memory.
 struct BodyBlock {
     BodyBlock *next;
     u_char bytes[BLOCK_BYTES];
 };
+
+static BodyBlock *spare;
+static ngx_uint_t spare_count;
+
+static BodyBlock *
+take_block(ngx_log_t *log)
+{
+    BodyBlock *block = spare;
+
+    if (block == NULL) {
+        block = mmap(NULL, sizeof(BodyBlock), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (block != MAP_FAILED) return block;
+        ngx_log_error(NGX_LOG_ERR, log, ngx_errno, "there is no memory for a body");
+        return NULL;
+    }
+    spare = block->next;
+    spare_count--;
+    return block;
+}
+
+static void
+give_block_back(BodyBlock *block)
+{
+    if (spare_count == MAX_SPARE) {
+        munmap(block, sizeof(BodyBlock));
+        return;
+    }
+    block->next = spare;
+    spare = block;
+    spare_count++;
+}
 
 /// A piece in parts, with the start of its message as the first one.
 typedef struct {
@@ -191,6 +226,25 @@ ngx_cp_decider_body_write(Decision *d, ObserverRing *ring, ngx_flag_t has_room)
     return result;
 }
 
+static void
+free_list(BodyBlock *block)
+{
+    BodyBlock *next;
+
+    for (; block != NULL; block = next) {
+        next = block->next;
+        give_block_back(block);
+    }
+}
+
+void
+ngx_cp_decider_body_free(Decision *d)
+{
+    free_list(d->body.first);
+    free_list(d->old_blocks);
+    d->body.first = d->old_blocks = NULL;
+}
+
 /// @brief Checks if the client has announced a body.
 static ngx_flag_t
 is_announced(const ngx_http_request_t *r)
@@ -205,6 +259,11 @@ ngx_cp_decider_body_begin(Decision *d)
     DeciderBody *body = &d->body;
     const ngx_chain_t *link;
 
+    // What an earlier pass still has can be in the buffers that nginx gives on now
+    if (body->first != NULL) {
+        body->last->next = d->old_blocks;
+        d->old_blocks = body->first;
+    }
     ngx_memzero(body, sizeof(*body));
     body->length = r->headers_in.chunked ? -1 : r->headers_in.content_length_n;
     if (r->request_body == NULL) {
@@ -225,6 +284,12 @@ ngx_flag_t
 ngx_cp_decider_body_is_full(const Decision *d)
 {
     return d->state == STATE_BODY && d->body.unread != NULL && d->body.arrived - d->cleared >= MAX_UNCLEARED;
+}
+
+ngx_flag_t
+ngx_cp_decider_body_has_room(const Decision *d)
+{
+    return d->body.arrived - d->cleared < MAX_UNCLEARED && d->body.arrived - d->sent < MAX_UNSENT;
 }
 
 /// @brief How much can go to the server without a verdict.
@@ -307,14 +372,9 @@ copy_buffer(ngx_http_request_t *r, DeciderBody *body, ngx_buf_t *buf)
         size_t length;
 
         if (offset == 0) {
-            BodyBlock *block = body->unused;
+            BodyBlock *block = take_block(r->connection->log);
 
-            if (block != NULL) {
-                body->unused = block->next;
-            } else {
-                block = ngx_palloc(r->pool, sizeof(BodyBlock));
-                if (block == NULL) return NGX_ERROR;
-            }
+            if (block == NULL) return NGX_ERROR;
             block->next = NULL;
             if (body->first == NULL) body->first = block; else body->last->next = block;
             body->last = block;
@@ -352,8 +412,7 @@ free_blocks(Decision *d)
     while ((block = body->first) != NULL && body->first_at + BLOCK_BYTES <= gone) {
         body->first = block->next;
         body->first_at += BLOCK_BYTES;
-        block->next = body->unused;
-        body->unused = block;
+        give_block_back(block);
     }
 }
 
@@ -419,7 +478,7 @@ let_flow(ngx_http_request_t *r, Decision *d, ngx_chain_t **out)
     ngx_chain_t **last = out;
     ngx_chain_t *link;
 
-    while (body->unread != NULL && body->arrived - d->cleared < MAX_UNCLEARED && count_busy(body) <= MAX_BUSY) {
+    while (body->unread != NULL && ngx_cp_decider_body_has_room(d) && count_busy(body) <= MAX_BUSY) {
         link = body->unread;
         if (copy_buffer(r, body, link->buf) != NGX_OK) return NGX_ERROR;
         body->unread = link->next;

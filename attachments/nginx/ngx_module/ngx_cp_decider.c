@@ -378,6 +378,10 @@ write_bodies(void)
             continue;
         }
         ngx_post_event(&notice, &ngx_posted_events);
+        // nginx has stopped reading until there is room
+        if (d->body.unread != NULL && ngx_cp_decider_body_has_room(d)) {
+            ngx_post_event(&d->wake, &ngx_posted_events);
+        }
 
         ngx_queue_remove(&d->queue);
         d->queued = ngx_cp_decider_body_is_left(d);
@@ -864,6 +868,7 @@ handle_cleanup(void *data)
     ngx_http_request_t *r = d->request;
 
     if (d->active) end_pass(d, r->err_status ? r->err_status : r->headers_out.status, r->header_sent);
+    ngx_cp_decider_body_free(d);
 }
 
 Decision *

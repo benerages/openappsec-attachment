@@ -39,7 +39,7 @@ chmod -R a+rX "$dir"
 docker network create --label "$label" "$label" >/dev/null
 
 cat > "$dir/driver.py" <<'EOF2'
-import collections, concurrent.futures, os, re, shlex, socket, subprocess, sys, threading, time, zlib
+import collections, concurrent.futures, itertools, os, re, shlex, socket, subprocess, sys, threading, time, zlib
 
 DIR, LABEL, NGINX_IMAGE = sys.argv[1:4]
 WANTED = sys.argv[4:]
@@ -324,7 +324,7 @@ with open(os.path.join(DIR, "data", "chunk"), "rb") as file:
 
 class Body:
     """A body of a beginning, so many bytes of CHUNK over and over, and an end. It is made while it is sent"""
-    count = 0
+    numbers = itertools.count(1) # each thread gets another one
 
     def __init__(self, begin=b"", size=0, end=b"", pieces=1, pause=0, pause_at_end=0):
         self.begin, self.size, self.end, self.pieces, self.pause, self.pause_at_end = begin, size, end, pieces, pause, pause_at_end
@@ -357,19 +357,19 @@ class Body:
 
     def shell(self):
         """The commands that write the same in the container of curl"""
-        Body.count += 1
-        name = os.path.join(DIR, "data", str(Body.count))
+        number = next(Body.numbers)
+        name = os.path.join(DIR, "data", str(number))
         for kind, content in (("begin", self.begin), ("end", self.end)):
             with open(f"{name}.{kind}", "wb") as file:
                 file.write(content)
             os.chmod(file.name, 0o644)
-        inside = f"/data/{Body.count}"
+        inside = f"/data/{number}"
         # head of this container is slow, so it only makes the last part
         whole = f"for i in $(seq {self.size // len(CHUNK)}); do cat /data/chunk; done; head -c {self.size % len(CHUNK)} /data/chunk"
         if self.pieces > 1:
             step = -(-self.size // self.pieces)
-            whole = f"{{ {whole}; }} > /tmp/{Body.count}; for i in $(seq 0 {self.pieces - 1}); do " \
-                    f"dd if=/tmp/{Body.count} bs={step} skip=$i count=1; sleep {self.pause}; done"
+            whole = f"{{ {whole}; }} > /tmp/{number}; for i in $(seq 0 {self.pieces - 1}); do " \
+                    f"dd if=/tmp/{number} bs={step} skip=$i count=1; sleep {self.pause}; done"
         return f"{{ cat {inside}.begin; {whole}; cat {inside}.end; sleep {self.pause_at_end}; }}"
 
 def multipart(size, last="value", **options):
@@ -1247,7 +1247,11 @@ def streams_are_not_held_back():
             for i in range(5):
                 if f"data: {i}\n\n".encode() in data:
                     seen.setdefault(i, time.monotonic() * 1000)
-    made = {int(i): int(at) for at, i in re.findall(r"^(\d+) event (\d)$", behind.read("out"), re.M)}
+    def events():
+        made = {int(i): int(at) for at, i in re.findall(r"^(\d+) event (\d)$", behind.read("out"), re.M)}
+        return made if len(made) == 5 else None
+    # The line of the last one can come later than the event itself
+    made = until(5, "the server has written its lines", events)
     check(all(seen[i] < made[i + 1] for i in range(4)), "an event comes after the next one is made", seen, made)
     with setup.nginx.connect() as s:
         s.sendall(f"GET /upgrade/2 HTTP/1.1\r\nHost: a.example.com\r\nX-Peer: {GO}\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n".encode())
@@ -1446,6 +1450,12 @@ def memory_of(nginx, name="VmRSS"):
     worker, = nginx.workers()
     return int(re.search(rf"{name}:\s+(\d+) kB", docker("exec", nginx.name, "cat", f"/proc/{worker}/status").stdout)[1])
 
+def all_memory_of(nginx):
+    """What the kernel says about the memory of the only worker, without the names of the units"""
+    worker, = nginx.workers()
+    text = docker("exec", nginx.name, "sh", "-c", f"cat /proc/{worker}/status; getconf PAGESIZE").stdout
+    return " ".join(re.findall(r"^(?:Vm(?:Size|HWM|RSS|Data)|Rss\w+):\s+\d+|^\d+$", text, re.M))
+
 def a_slow_server_does_not_fill_the_memory():
     setup = Setup(bodies())
     check(setup.nginx.upload("1", "/off/warm", GO, Body(size=1000000))[0] == 200, "the first one")
@@ -1462,6 +1472,43 @@ def a_slow_server_does_not_fill_the_memory():
             # AddressSanitizer keeps memory that is free
             check(IS_ASAN or most - before < 32 * 1024, "the memory grew by", most - before, "KiB")
     setup.finish_with(passed=3)
+
+def many_uploads_do_not_fill_the_memory():
+    # The peer does not read for a while, and the clients are fast
+    setup = Setup(bodies(timeout="20s"))
+    check(setup.nginx.upload("1", "/off/warm", GO, Body(size=1000000))[0] == 200, "the first one")
+    before = most = memory_of(setup.nginx)
+    body = Body(size=12 << 20)
+    asked = [("1", f"/off/many/{i}", GO + ("rest=3000; at=2000000" if i == 0 else ""), body) for i in range(40)]
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        answers, seen, begin = pool.submit(together, setup.nginx.upload, asked), [], time.monotonic()
+        while not answers.done():
+            now = memory_of(setup.nginx)
+            seen.append((round(time.monotonic() - begin, 1), now - before))
+            if now > most:
+                most, parts = now, all_memory_of(setup.nginx)
+            time.sleep(0.1)
+        check([a[0] for a in answers.result()] == [200] * 40, "the statuses are", [a[0] for a in answers.result()])
+    for i in range(40):
+        check(behind_got(f"/many/{i}") == [(body.length, 1, body.crc())], "upload", i, "is not the same")
+    check(most - before < 48 * 1024, "the memory grew by", most - before, "KiB:", seen, parts)
+    setup.finish_with(passed=41)
+
+def memory_goes_back_during_an_upload():
+    setup = Setup(bodies(timeout="20s"))
+    check(setup.nginx.upload("1", "/off/warm", GO, Body(size=1000000))[0] == 200, "the first one")
+    before = memory_of(setup.nginx)
+    # Nothing is cleared for a second, and after that everything. The client goes on slowly.
+    body = Body(size=10 << 20, end=b"a" * 100000)
+    with setup.nginx.connect(60) as s:
+        begin_upload(s, "/off/held", GO + "clear=1000; more=1000", body.length, b"".join(body.middle()))
+        # Some free blocks stay with the worker
+        until(20, "nginx keeps the body", lambda: memory_of(setup.nginx) - before > 8 * 1024)
+        until(20, "the memory is free again", lambda: memory_of(setup.nginx) - before < 6 * 1024)
+        s.sendall(body.end)
+        check(read_answer(s)[0] == 200, "the status")
+    check(behind_got("/held") == [(body.length, 1, body.crc())], "the server got", behind_got("/held"))
+    setup.finish_with(passed=2)
 
 def the_agent_goes_in_the_middle_of_a_body():
     for down, status in ("pass", 200), ("block", 503):
@@ -1491,7 +1538,8 @@ def upload_all(setup, uploads, threads):
     together(lambda upload: one(*upload[:5], **upload[5]), [(upload,) for upload in uploads], threads)
 
 def uploads_arrive_unchanged():
-    setup = Setup(bodies(timeout="1s"))
+    # nginx keeps a connection of HTTP/3 that curl has left for more than a minute, with a place for each of its streams
+    setup = Setup(bodies(timeout="1s", connections=4096))
     options = {"headers": FORM, "seconds": 240}
     each = [(protocol, mode) for protocol in PROTOCOLS for mode in ("on", "off")]
     # 3 MiB over 3 minutes, beside all others
@@ -1566,7 +1614,8 @@ CASES = [
     a_later_part_of_an_earlier_body_does_not_go_on, the_path_is_the_one_of_the_client,
     a_slow_agent_does_not_meet_the_time_of_the_client, a_client_that_stops_meets_its_time,
     an_answered_connection_ends_in_time, the_ring_is_full_for_a_while,
-    a_slow_server_does_not_fill_the_memory, the_agent_goes_in_the_middle_of_a_body, uploads_arrive_unchanged,
+    a_slow_server_does_not_fill_the_memory, many_uploads_do_not_fill_the_memory, memory_goes_back_during_an_upload,
+    the_agent_goes_in_the_middle_of_a_body, uploads_arrive_unchanged,
 ]
 # These need much memory or much time, so they only run by their names
 ON_REQUEST = [large_uploads_arrive_unchanged, measure_uploads]

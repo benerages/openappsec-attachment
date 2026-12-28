@@ -43,7 +43,6 @@ typedef struct {
     uint64_t passed; ///< BODY_FLOWS: so much was given on.
     BodyBlock *first; ///< The blocks in the order of the body. All but the last one are full.
     BodyBlock *last;
-    BodyBlock *unused;
     uint64_t first_at; ///< The position where the first block begins.
     ngx_chain_t *unread; ///< Buffers of nginx that are not in a block yet.
     ngx_chain_t *free; ///< Own buffers.
@@ -85,6 +84,7 @@ typedef struct {
     unsigned is_answer:1; ///< The response header is the one of the answer.
     DeciderAnswer answer;
     DeciderBody body;
+    BodyBlock *old_blocks; ///< Of earlier passes.
 } Decision;
 
 // ---------------------------------------------------------------- ngx_cp_decider.c
@@ -158,6 +158,18 @@ ngx_cp_decider_body_is_left(const Decision *d);
 ///
 ObserverResult
 ngx_cp_decider_body_write(Decision *d, ObserverRing *ring, ngx_flag_t has_room);
+
+///
+/// @brief Checks if more of the body can wait here.
+///
+ngx_flag_t
+ngx_cp_decider_body_has_room(const Decision *d);
+
+///
+/// @brief Gives the memory of the blocks back at the end of the request.
+///
+void
+ngx_cp_decider_body_free(Decision *d);
 
 ///
 /// @brief Checks if nginx has stopped reading because oas-agent clears nothing.
