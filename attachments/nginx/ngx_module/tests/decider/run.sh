@@ -1450,6 +1450,12 @@ def memory_of(nginx, name="VmRSS"):
     worker, = nginx.workers()
     return int(re.search(rf"{name}:\s+(\d+) kB", docker("exec", nginx.name, "cat", f"/proc/{worker}/status").stdout)[1])
 
+def all_memory_of(nginx):
+    """What the kernel says about the memory of the only worker, without the names of the units"""
+    worker, = nginx.workers()
+    text = docker("exec", nginx.name, "sh", "-c", f"cat /proc/{worker}/status; getconf PAGESIZE").stdout
+    return " ".join(re.findall(r"^(?:Vm(?:Size|HWM|RSS|Data)|Rss\w+):\s+\d+|^\d+$", text, re.M))
+
 def a_slow_server_does_not_fill_the_memory():
     setup = Setup(bodies())
     check(setup.nginx.upload("1", "/off/warm", GO, Body(size=1000000))[0] == 200, "the first one")
@@ -1475,14 +1481,17 @@ def many_uploads_do_not_fill_the_memory():
     body = Body(size=12 << 20)
     asked = [("1", f"/off/many/{i}", GO + ("rest=3000; at=2000000" if i == 0 else ""), body) for i in range(40)]
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
-        answers = pool.submit(together, setup.nginx.upload, asked)
+        answers, seen, begin = pool.submit(together, setup.nginx.upload, asked), [], time.monotonic()
         while not answers.done():
-            most = max(most, memory_of(setup.nginx))
+            now = memory_of(setup.nginx)
+            seen.append((round(time.monotonic() - begin, 1), now - before))
+            if now > most:
+                most, parts = now, all_memory_of(setup.nginx)
             time.sleep(0.1)
         check([a[0] for a in answers.result()] == [200] * 40, "the statuses are", [a[0] for a in answers.result()])
     for i in range(40):
         check(behind_got(f"/many/{i}") == [(body.length, 1, body.crc())], "upload", i, "is not the same")
-    check(most - before < 48 * 1024, "the memory grew by", most - before, "KiB")
+    check(most - before < 48 * 1024, "the memory grew by", most - before, "KiB:", seen, parts)
     setup.finish_with(passed=41)
 
 def memory_goes_back_during_an_upload():
