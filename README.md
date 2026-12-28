@@ -27,7 +27,7 @@ waf_agent_down pass;                    # http, server, location: pass or block,
 
 `waf_agent_down` counts if there is no verdict because the agent is not there or does not answer in time. With `pass` the request goes to the server without a verdict, with `block` the client gets 503. A request whose URI or whose header is over about 60,000 bytes is always answered with 414 or 431. `cp-nano-nginx-attachment off;` switches both agents off.
 
-Of the body of a request, the module sends 16 KiB at first, and then as much as the agent has room for. The rest stays where nginx has it. So many uploads at the same time wait for each other in nginx, and none of them needs a place in the memory of the agent before its turn. An older agent does not say how much room it has, and gets each body at once.
+Of the body of a request, the module sends 4 KiB at first, and then as much as the agent has room for. The rest stays where nginx has it. So many uploads at the same time wait for each other in nginx, and none of them needs a place in the memory of the agent before its turn. An older agent does not say how much room it has, and gets each body at once.
 
 The body goes to the agent while it arrives. nginx passes it on as it is configured:
 

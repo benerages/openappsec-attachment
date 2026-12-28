@@ -24,7 +24,7 @@
 #define DECIDER_STEP_CLEARED 3 // a part of the body can go on, no verdict yet
 #define DECIDER_STEP_ROOM 4 // there is room for more of the body at oas-agent, no verdict yet
 
-#define DECIDER_ROOM_KIB 16 // so much of a body goes to oas-agent before it says that there is more room
+#define DECIDER_ROOM_KIB 4 // so much of a body goes to oas-agent before it says that there is more room
 
 #define DECIDER_CONTINUE 0
 #define DECIDER_PASS 1

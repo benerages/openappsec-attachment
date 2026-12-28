@@ -1106,7 +1106,7 @@ def a_body_waits_for_room():
         path = path.split("/", 2)[2]
         check(behind_got("/" + path) == [(body.length, 1, body.crc())], path, "at the server", behind_got("/" + path))
     for mode in "on", "off":
-        for i, first in enumerate((16384, 20000, 100000)):
+        for i, first in enumerate((4096, 20000, 100000)):
             session, = peer.finished(f"/room/{mode}/{i}")
             came = 0
             for m in session:
