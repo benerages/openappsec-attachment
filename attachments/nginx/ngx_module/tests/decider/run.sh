@@ -1463,6 +1463,40 @@ def a_slow_server_does_not_fill_the_memory():
             check(IS_ASAN or most - before < 32 * 1024, "the memory grew by", most - before, "KiB")
     setup.finish_with(passed=3)
 
+def many_uploads_do_not_fill_the_memory():
+    # The peer does not read for a while, and the clients are fast
+    setup = Setup(bodies(timeout="20s"))
+    check(setup.nginx.upload("1", "/off/warm", GO, Body(size=1000000))[0] == 200, "the first one")
+    before = most = memory_of(setup.nginx)
+    body = Body(size=12 << 20)
+    asked = [("1", f"/off/many/{i}", GO + ("rest=3000; at=2000000" if i == 0 else ""), body) for i in range(40)]
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        answers = pool.submit(together, setup.nginx.upload, asked)
+        while not answers.done():
+            most = max(most, memory_of(setup.nginx))
+            time.sleep(0.1)
+        check([a[0] for a in answers.result()] == [200] * 40, "the statuses are", [a[0] for a in answers.result()])
+    for i in range(40):
+        check(behind_got(f"/many/{i}") == [(body.length, 1, body.crc())], "upload", i, "is not the same")
+    # AddressSanitizer keeps memory that is free
+    check(IS_ASAN or most - before < 48 * 1024, "the memory grew by", most - before, "KiB")
+    setup.finish_with(passed=41)
+
+def memory_goes_back_during_an_upload():
+    setup = Setup(bodies(timeout="20s"))
+    check(setup.nginx.upload("1", "/off/warm", GO, Body(size=1000000))[0] == 200, "the first one")
+    before = memory_of(setup.nginx)
+    # Nothing is cleared for a second, and after that everything. The client goes on slowly.
+    body = Body(size=10 << 20, end=b"a" * 100000)
+    with setup.nginx.connect(60) as s:
+        begin_upload(s, "/off/held", GO + "clear=1000; more=1000", body.length, b"".join(body.middle()))
+        until(20, "nginx keeps the body", lambda: memory_of(setup.nginx) - before > 5 * 1024)
+        until(20, "the memory is free again", lambda: IS_ASAN or memory_of(setup.nginx) - before < 3 * 1024)
+        s.sendall(body.end)
+        check(read_answer(s)[0] == 200, "the status")
+    check(behind_got("/held") == [(body.length, 1, body.crc())], "the server got", behind_got("/held"))
+    setup.finish_with(passed=2)
+
 def the_agent_goes_in_the_middle_of_a_body():
     for down, status in ("pass", 200), ("block", 503):
         setup = Setup(bodies(location=RUST, http=f"waf_agent_down {down};"))
@@ -1491,7 +1525,8 @@ def upload_all(setup, uploads, threads):
     together(lambda upload: one(*upload[:5], **upload[5]), [(upload,) for upload in uploads], threads)
 
 def uploads_arrive_unchanged():
-    setup = Setup(bodies(timeout="1s"))
+    # nginx keeps a connection of HTTP/3 that curl has left for more than a minute, with a place for each of its streams
+    setup = Setup(bodies(timeout="1s", connections=4096))
     options = {"headers": FORM, "seconds": 240}
     each = [(protocol, mode) for protocol in PROTOCOLS for mode in ("on", "off")]
     # 3 MiB over 3 minutes, beside all others
@@ -1566,7 +1601,8 @@ CASES = [
     a_later_part_of_an_earlier_body_does_not_go_on, the_path_is_the_one_of_the_client,
     a_slow_agent_does_not_meet_the_time_of_the_client, a_client_that_stops_meets_its_time,
     an_answered_connection_ends_in_time, the_ring_is_full_for_a_while,
-    a_slow_server_does_not_fill_the_memory, the_agent_goes_in_the_middle_of_a_body, uploads_arrive_unchanged,
+    a_slow_server_does_not_fill_the_memory, many_uploads_do_not_fill_the_memory, memory_goes_back_during_an_upload,
+    the_agent_goes_in_the_middle_of_a_body, uploads_arrive_unchanged,
 ]
 # These need much memory or much time, so they only run by their names
 ON_REQUEST = [large_uploads_arrive_unchanged, measure_uploads]

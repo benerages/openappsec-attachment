@@ -30,7 +30,7 @@ waf_agent_down pass;                    # http, server, location: pass or block,
 The body goes to the agent while it arrives. nginx passes it on as it is configured:
 
 - With `proxy_request_buffering on`, nginx collects the body as always, and connects to the server after the verdict.
-- With `proxy_request_buffering off`, the bytes that the agent has examined go to the server at once. The end of the body stays in nginx until the verdict, and with a `Content-Length` also the last 1024 bytes, so the server gets a complete request only after it. Up to about 16 MiB that are not examined yet wait in memory for each request.
+- With `proxy_request_buffering off`, the bytes that the agent has examined go to the server at once. The end of the body stays in nginx until the verdict, and with a `Content-Length` also the last 1024 bytes, so the server gets a complete request only after it. Up to about 16 MiB that are not examined yet wait in memory for each request, and of them at most 256 KiB that have found no room in the ring to the agent. This memory goes back as soon as the server has the bytes. The agent counts them for all requests together, and answers a request that is over its limit.
 
 An upload can be of any size. After an early verdict that lets a request pass, the rest of the body does not go to the agent any more. Of a WebSocket, only the request that opens it is examined.
 

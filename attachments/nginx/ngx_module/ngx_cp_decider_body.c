@@ -20,10 +20,12 @@
 #define BLOCK_BYTES (32 * 1024)
 #define MAX_BUSY (64 * 1024) ///< Bytes on the way to the server. With more of them, nginx stops reading.
 #define MAX_UNCLEARED (16 * 1024 * 1024 + 256 * 1024) ///< The highest limit of a policy, and some room.
+#define MAX_UNSENT (256 * 1024) ///< Bytes for which the ring had no room. With more of them, nginx stops reading.
 #define KEPT_BACK 1024 ///< With a known length, the server never has all bytes before the verdict.
 
 #define OWN_TAG ((ngx_buf_tag_t)&ngx_cp_decider_body_filter)
 
+/// It is not in the memory of the request, so it goes back while the request goes on.
 struct BodyBlock {
     BodyBlock *next;
     u_char bytes[BLOCK_BYTES];
@@ -191,6 +193,26 @@ ngx_cp_decider_body_write(Decision *d, ObserverRing *ring, ngx_flag_t has_room)
     return result;
 }
 
+static void
+free_list(BodyBlock *block)
+{
+    BodyBlock *next;
+
+    for (; block != NULL; block = next) {
+        next = block->next;
+        ngx_free(block);
+    }
+}
+
+void
+ngx_cp_decider_body_free(Decision *d)
+{
+    free_list(d->body.first);
+    free_list(d->body.unused);
+    free_list(d->old_blocks);
+    d->body.first = d->body.unused = d->old_blocks = NULL;
+}
+
 /// @brief Checks if the client has announced a body.
 static ngx_flag_t
 is_announced(const ngx_http_request_t *r)
@@ -205,6 +227,12 @@ ngx_cp_decider_body_begin(Decision *d)
     DeciderBody *body = &d->body;
     const ngx_chain_t *link;
 
+    // What an earlier pass still has can be in the buffers that nginx gives on now
+    if (body->first != NULL) {
+        body->last->next = d->old_blocks;
+        d->old_blocks = body->first;
+    }
+    free_list(body->unused);
     ngx_memzero(body, sizeof(*body));
     body->length = r->headers_in.chunked ? -1 : r->headers_in.content_length_n;
     if (r->request_body == NULL) {
@@ -225,6 +253,12 @@ ngx_flag_t
 ngx_cp_decider_body_is_full(const Decision *d)
 {
     return d->state == STATE_BODY && d->body.unread != NULL && d->body.arrived - d->cleared >= MAX_UNCLEARED;
+}
+
+ngx_flag_t
+ngx_cp_decider_body_has_room(const Decision *d)
+{
+    return d->body.arrived - d->cleared < MAX_UNCLEARED && d->body.arrived - d->sent < MAX_UNSENT;
 }
 
 /// @brief How much can go to the server without a verdict.
@@ -312,7 +346,7 @@ copy_buffer(ngx_http_request_t *r, DeciderBody *body, ngx_buf_t *buf)
             if (block != NULL) {
                 body->unused = block->next;
             } else {
-                block = ngx_palloc(r->pool, sizeof(BodyBlock));
+                block = ngx_alloc(sizeof(BodyBlock), r->connection->log);
                 if (block == NULL) return NGX_ERROR;
             }
             block->next = NULL;
@@ -340,7 +374,7 @@ count_busy(const DeciderBody *body)
     return bytes;
 }
 
-/// @brief Takes back the blocks that both the server and oas-agent have got.
+/// @brief Takes back the blocks that both the server and oas-agent have got. One of them waits for the next bytes.
 static void
 free_blocks(Decision *d)
 {
@@ -352,8 +386,12 @@ free_blocks(Decision *d)
     while ((block = body->first) != NULL && body->first_at + BLOCK_BYTES <= gone) {
         body->first = block->next;
         body->first_at += BLOCK_BYTES;
-        block->next = body->unused;
-        body->unused = block;
+        if (body->unused == NULL) {
+            block->next = NULL;
+            body->unused = block;
+        } else {
+            ngx_free(block);
+        }
     }
 }
 
@@ -419,7 +457,7 @@ let_flow(ngx_http_request_t *r, Decision *d, ngx_chain_t **out)
     ngx_chain_t **last = out;
     ngx_chain_t *link;
 
-    while (body->unread != NULL && body->arrived - d->cleared < MAX_UNCLEARED && count_busy(body) <= MAX_BUSY) {
+    while (body->unread != NULL && ngx_cp_decider_body_has_room(d) && count_busy(body) <= MAX_BUSY) {
         link = body->unread;
         if (copy_buffer(r, body, link->buf) != NGX_OK) return NGX_ERROR;
         body->unread = link->next;
