@@ -1247,7 +1247,11 @@ def streams_are_not_held_back():
             for i in range(5):
                 if f"data: {i}\n\n".encode() in data:
                     seen.setdefault(i, time.monotonic() * 1000)
-    made = {int(i): int(at) for at, i in re.findall(r"^(\d+) event (\d)$", behind.read("out"), re.M)}
+    def events():
+        made = {int(i): int(at) for at, i in re.findall(r"^(\d+) event (\d)$", behind.read("out"), re.M)}
+        return made if len(made) == 5 else None
+    # The line of the last one can come later than the event itself
+    made = until(5, "the server has written its lines", events)
     check(all(seen[i] < made[i + 1] for i in range(4)), "an event comes after the next one is made", seen, made)
     with setup.nginx.connect() as s:
         s.sendall(f"GET /upgrade/2 HTTP/1.1\r\nHost: a.example.com\r\nX-Peer: {GO}\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n".encode())
@@ -1478,8 +1482,7 @@ def many_uploads_do_not_fill_the_memory():
         check([a[0] for a in answers.result()] == [200] * 40, "the statuses are", [a[0] for a in answers.result()])
     for i in range(40):
         check(behind_got(f"/many/{i}") == [(body.length, 1, body.crc())], "upload", i, "is not the same")
-    # AddressSanitizer keeps memory that is free
-    check(IS_ASAN or most - before < 48 * 1024, "the memory grew by", most - before, "KiB")
+    check(most - before < 48 * 1024, "the memory grew by", most - before, "KiB")
     setup.finish_with(passed=41)
 
 def memory_goes_back_during_an_upload():
@@ -1490,8 +1493,9 @@ def memory_goes_back_during_an_upload():
     body = Body(size=10 << 20, end=b"a" * 100000)
     with setup.nginx.connect(60) as s:
         begin_upload(s, "/off/held", GO + "clear=1000; more=1000", body.length, b"".join(body.middle()))
-        until(20, "nginx keeps the body", lambda: memory_of(setup.nginx) - before > 5 * 1024)
-        until(20, "the memory is free again", lambda: IS_ASAN or memory_of(setup.nginx) - before < 3 * 1024)
+        # Some free blocks stay with the worker
+        until(20, "nginx keeps the body", lambda: memory_of(setup.nginx) - before > 8 * 1024)
+        until(20, "the memory is free again", lambda: memory_of(setup.nginx) - before < 6 * 1024)
         s.sendall(body.end)
         check(read_answer(s)[0] == 200, "the status")
     check(behind_got("/held") == [(body.length, 1, body.crc())], "the server got", behind_got("/held"))

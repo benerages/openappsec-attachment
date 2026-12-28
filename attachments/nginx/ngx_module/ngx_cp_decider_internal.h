@@ -43,7 +43,6 @@ typedef struct {
     uint64_t passed; ///< BODY_FLOWS: so much was given on.
     BodyBlock *first; ///< The blocks in the order of the body. All but the last one are full.
     BodyBlock *last;
-    BodyBlock *unused;
     uint64_t first_at; ///< The position where the first block begins.
     ngx_chain_t *unread; ///< Buffers of nginx that are not in a block yet.
     ngx_chain_t *free; ///< Own buffers.
