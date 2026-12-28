@@ -54,6 +54,7 @@ typedef enum { PEER_AWAY, PEER_GREETING, PEER_READY } PeerState;
 static struct {
     PeerState state;
     ngx_uint_t number; ///< A new one for each attempt.
+    uint16_t room_kib; ///< As in the greeting: 0 if oas-agent is older and does not know it.
     ngx_connection_t *connection;
     unsigned char answer[DECIDER_READY_BYTES];
     size_t answered;
@@ -194,6 +195,15 @@ take_verdict(uint32_t session, const DeciderVerdict *verdict)
         return 1;
     }
 
+    if (verdict->step == DECIDER_STEP_ROOM) {
+        if (!d->went_on || verdict->cleared < d->room) return 0;
+        d->room = verdict->cleared;
+        // It also comes while the request waits for a place, so that its time does not run
+        if (d->timer.timer_set) ngx_cp_decider_start_timer(d);
+        ngx_cp_decider_queue_body(d);
+        return 1;
+    }
+
     if (d->went_on) return 0;
     d->went_on = 1;
     d->state = d->has_body ? STATE_BODY : STATE_END;
@@ -280,6 +290,7 @@ send_head(Decision *d)
     ngx_queue_remove(&d->queue);
     d->queued = 0;
     d->session = last_session;
+    d->room = peer.room_kib != 0 ? (uint64_t)peer.room_kib * 1024 : UINT64_MAX;
     d->node.key = last_session;
     ngx_rbtree_insert(&sessions, &d->node);
     d->listed = 1;
@@ -539,7 +550,8 @@ close_descriptors(void)
 }
 
 /// @brief Reads what is there of the answer to the greeting. The descriptors come with its first bytes.
-/// @returns NGX_OK if the connection stands, NGX_AGAIN if bytes are missing, or NGX_ERROR.
+/// @returns NGX_OK if the connection stands, NGX_AGAIN if bytes are missing, NGX_DECLINED if oas-agent can be an older one
+/// that knows no room for a body, or NGX_ERROR.
 static ngx_int_t
 receive_answer(void)
 {
@@ -585,6 +597,7 @@ receive_answer(void)
         is_old_logged = 1;
         ngx_log_error(NGX_LOG_ERR, ngx_cycle->log, 0, "oas-agent has an older version and does not decide about requests");
     }
+    if (status == DECIDER_WRONG_NUMBER && peer.room_kib != 0) return NGX_DECLINED;
     if (status != 0) return NGX_ERROR;
     if (wanted < DECIDER_READY_BYTES) return receive_answer();
 
@@ -609,6 +622,19 @@ begin_connection(void)
     if (peer.state == PEER_READY) write_waiting();
 }
 
+/// @brief Begins the attempt again with a greeting that an older oas-agent knows. The requests go on waiting.
+static void
+greet_older(void)
+{
+    ngx_close_connection(peer.connection);
+    peer.connection = NULL;
+    peer.state = PEER_AWAY;
+    peer.room_kib = 0;
+    close_descriptors();
+    stop_event(&attempt_timer);
+    connect_to_agent();
+}
+
 /// @brief The read event of the connection.
 static void
 handle_agent(ngx_event_t *event)
@@ -627,6 +653,10 @@ handle_agent(ngx_event_t *event)
         result = receive_answer();
         if (result == NGX_ERROR) {
             end_connection("the answer is not valid");
+            return;
+        }
+        if (result == NGX_DECLINED) {
+            greet_older();
             return;
         }
         if (result == NGX_OK) begin_connection();
@@ -670,7 +700,7 @@ connect_to_agent(void)
     ngx_connection_t *c = NULL;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 
-    decider_hello(hello, ngx_worker, get_saved_num_of_workers(), getpid(), geteuid(), getegid(), step_msec);
+    decider_hello(hello, ngx_worker, get_saved_num_of_workers(), getpid(), geteuid(), getegid(), peer.room_kib, step_msec);
     if (fd >= 0 && connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0 &&
         send(fd, hello, sizeof(hello), MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)sizeof(hello)) {
         c = ngx_get_connection(fd, ngx_cycle->log);
@@ -714,6 +744,7 @@ end_connection(const char *reason)
 
     if (state == PEER_AWAY) return;
     peer.state = PEER_AWAY;
+    peer.room_kib = DECIDER_ROOM_KIB; // the next one can be a newer one
     if (state == PEER_READY) {
         ngx_log_error(ngx_exiting || ngx_terminate ? NGX_LOG_NOTICE : NGX_LOG_ERR, ngx_cycle->log, 0,
             "the connection to oas-agent has ended: %s", reason);
@@ -763,6 +794,7 @@ ngx_cp_decider_init_worker(ngx_cycle_t *cycle)
     address.sun_family = AF_UNIX;
     memcpy(address.sun_path, conf->agent_socket.data, conf->agent_socket.len);
     step_msec = conf->agent_timeout;
+    peer.room_kib = DECIDER_ROOM_KIB;
 
     no_connection.fd = (ngx_socket_t)-1;
     ngx_rbtree_init(&sessions, &no_session, ngx_rbtree_insert_value);

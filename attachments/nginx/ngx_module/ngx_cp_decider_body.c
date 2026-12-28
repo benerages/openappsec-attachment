@@ -71,20 +71,22 @@ typedef struct {
     uint16_t sizes[PIECE_PARTS];
     uint8_t count;
     size_t bytes; ///< Without the start.
+    size_t most; ///< The bytes do not get more.
 } Piece;
 
 static void
-begin_piece(Piece *piece, uint32_t session)
+begin_piece(Piece *piece, const Decision *d)
 {
     uint16_t kind = KIND_BODY;
 
     ngx_memzero(piece->start, sizeof(piece->start));
     memcpy(piece->start, &kind, 2);
-    memcpy(piece->start + 2, &session, 4);
+    memcpy(piece->start + 2, &d->session, 4);
     piece->parts[0] = (const char *)piece->start;
     piece->sizes[0] = sizeof(piece->start);
     piece->count = 1;
     piece->bytes = 0;
+    piece->most = (size_t)ngx_min(PIECE_BYTES, d->room - d->sent);
 }
 
 /// @brief Adds as many bytes as fit into the piece.
@@ -92,7 +94,7 @@ begin_piece(Piece *piece, uint32_t session)
 static size_t
 add_part(Piece *piece, const u_char *bytes, size_t length)
 {
-    length = ngx_min(length, PIECE_BYTES - piece->bytes);
+    length = ngx_min(length, piece->most - piece->bytes);
     if (length == 0 || piece->count == PIECE_PARTS) return 0;
     piece->parts[piece->count] = (const char *)bytes;
     piece->sizes[piece->count++] = (uint16_t)length;
@@ -120,7 +122,7 @@ add_file(Piece *piece, ngx_fd_t fd, off_t at, off_t length)
 
     if (fd == NGX_INVALID_FILE) return;
     do {
-        got = pread(fd, bytes, (size_t)ngx_min(length, PIECE_BYTES), at);
+        got = pread(fd, bytes, (size_t)ngx_min(length, (off_t)piece->most), at);
     } while (got < 0 && errno == EINTR);
     if (got > 0) add_part(piece, bytes, (size_t)got);
 }
@@ -199,7 +201,8 @@ ngx_cp_decider_body_is_left(const Decision *d)
 {
     const DeciderBody *body = &d->body;
 
-    return d->state == STATE_BODY && (d->sent < body->arrived || (body->end_seen && body->unread == NULL));
+    if (d->state != STATE_BODY) return 0;
+    return d->sent < body->arrived ? d->sent < d->room : body->end_seen && body->unread == NULL;
 }
 
 ObserverResult
@@ -218,7 +221,7 @@ ngx_cp_decider_body_write(Decision *d, ObserverRing *ring, ngx_flag_t has_room)
         return result;
     }
     if (!has_room) return OBSERVER_FULL;
-    begin_piece(&piece, d->session);
+    begin_piece(&piece, d);
     if (d->body.mode == BODY_FLOWS) add_blocks(&piece, d); else add_stored(&piece, d);
     if (piece.bytes == 0) return OBSERVER_TOO_LARGE;
     result = observer_ring_write(ring, piece.parts, piece.sizes, piece.count);
@@ -283,7 +286,9 @@ ngx_cp_decider_body_begin(Decision *d)
 ngx_flag_t
 ngx_cp_decider_body_is_full(const Decision *d)
 {
-    return d->state == STATE_BODY && d->body.unread != NULL && d->body.arrived - d->cleared >= MAX_UNCLEARED;
+    if (d->state != STATE_BODY || d->body.unread == NULL || d->body.arrived - d->cleared < MAX_UNCLEARED) return 0;
+    // Without room it is not the turn of oas-agent to say something about these bytes
+    return d->sent < d->room;
 }
 
 ngx_flag_t
@@ -351,8 +356,8 @@ send_new(Decision *d)
     Piece piece;
 
     if (d->queued || d->sent != d->body.arrived) return;
-    while (link != NULL && d->state == STATE_BODY) {
-        begin_piece(&piece, d->session);
+    while (link != NULL && d->state == STATE_BODY && d->sent < d->room) {
+        begin_piece(&piece, d);
         add_buffers(&piece, link, offset);
         if (piece.bytes == 0 || ngx_cp_decider_write_piece(piece.parts, piece.sizes, piece.count) != NGX_OK) return;
         d->sent += piece.bytes;

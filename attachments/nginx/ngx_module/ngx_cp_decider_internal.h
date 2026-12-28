@@ -69,6 +69,7 @@ typedef struct {
     ngx_uint_t segments; ///< What the head takes in the ring.
     ngx_uint_t messages; ///< How many messages had come when the timer began.
     uint64_t sent; ///< Bytes of the body that are in the ring.
+    uint64_t room; ///< Bytes of the body that oas-agent takes. What is behind them stays where nginx has it.
     uint64_t cleared; ///< Bytes of the body that can go on.
     unsigned active:1; ///< The pass has begun, and no other engine has taken over.
     unsigned listed:1; ///< In the tree. The start was written, and the end of the session was not.

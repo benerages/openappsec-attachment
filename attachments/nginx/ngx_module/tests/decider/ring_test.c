@@ -394,13 +394,13 @@ new_verdict(uint32_t title, uint32_t body, uint32_t location, size_t *length)
     return message;
 }
 
-/// Makes a release of so many bytes of the body. The caller frees it.
+/// Makes a release of so many bytes of the body, or room for them. The caller frees it.
 static unsigned char *
-new_release(uint64_t cleared, size_t *length)
+new_number(int step, uint64_t cleared, size_t *length)
 {
     unsigned char *message = new_verdict(0, 0, 0, length);
 
-    message[6] = DECIDER_STEP_CLEARED;
+    message[6] = (unsigned char)step;
     memset(message + 7, 0, 7);
     put64(message + 56, cleared);
     return message;
@@ -458,21 +458,22 @@ a_release_has_its_bytes(void)
     size_t i;
     unsigned char *message;
 
-    for (i = 0; i < COUNT(numbers); i++) {
+    for (i = 0; i < 2 * COUNT(numbers); i++) {
         DeciderVerdict v;
         uint32_t session = 0;
+        int step = i % 2 == 0 ? DECIDER_STEP_CLEARED : DECIDER_STEP_ROOM;
 
-        message = new_release(numbers[i], &length);
+        message = new_number(step, numbers[i / 2], &length);
         CHECK(decider_parse(message, length, &session, &v) == 0);
-        CHECK(session == 0x11121314 && v.step == DECIDER_STEP_CLEARED && v.verdict == DECIDER_CONTINUE);
-        CHECK(v.cleared == numbers[i]);
+        CHECK(session == 0x11121314 && v.step == step && v.verdict == DECIDER_CONTINUE);
+        CHECK(v.cleared == numbers[i / 2]);
         CHECK(v.status == 0 && v.form == 0 && v.flags == 0 && v.retry_after == 0);
         CHECK(v.title_len == 0 && v.body_len == 0 && v.location_len == 0);
         free(message);
     }
 
     // All other fields but the id are 0
-    message = new_release(65536, &length);
+    message = new_number(DECIDER_STEP_ROOM, 65536, &length);
     for (i = 7; i < 56; i++) {
         if (i >= 14 && i < 50) continue;
         message[i] = 1;
@@ -575,7 +576,7 @@ every_length_one_off_is_refused(void)
 static int
 is_known(uint32_t step, uint32_t verdict, uint32_t status, uint32_t form, uint32_t flags)
 {
-    if (step == 3) return verdict == 0 && status == 0 && form == 0 && flags == 0;
+    if (step == 3 || step == 4) return verdict == 0 && status == 0 && form == 0 && flags == 0;
     if (step != 1 && step != 2) return 0;
     if (form > 2 || flags > 3) return 0;
     if (verdict == 0) return step == 1 && status == 0;
@@ -597,9 +598,9 @@ unknown_values_are_refused(void)
     uint32_t i;
     size_t s;
 
-    // Step 3 is in a_release_has_its_bytes
-    for (step = 0; step <= 4; step++) {
-        if (step == DECIDER_STEP_CLEARED) continue;
+    // Steps 3 and 4 are in a_release_has_its_bytes
+    for (step = 0; step <= 5; step++) {
+        if (step == DECIDER_STEP_CLEARED || step == DECIDER_STEP_ROOM) continue;
         for (verdict = 0; verdict <= 3; verdict++) {
             for (s = 0; s < COUNT(statuses); s++) {
                 for (form = 0; form <= 3; form++) {
@@ -702,7 +703,7 @@ random_messages_are_read_inside_of_their_memory(void)
         } else {
             size_t full;
             unsigned char *whole = round % 8 == 7
-                ? new_release(next_random(), &full)
+                ? new_number(round % 16 == 7 ? DECIDER_STEP_CLEARED : DECIDER_STEP_ROOM, next_random(), &full)
                 : new_verdict(random_between(0, 260), random_between(0, 40), random_between(0, 40), &full);
 
             for (i = random_between(0, 2); i > 0; i--) {
@@ -718,7 +719,7 @@ random_messages_are_read_inside_of_their_memory(void)
         CHECK(result == 0 || result == -1);
         if (result == 0) {
             CHECK(is_known(v.step, v.verdict, v.status, v.form, v.flags));
-            CHECK(v.step == DECIDER_STEP_CLEARED || v.cleared == 0);
+            CHECK(v.step == DECIDER_STEP_CLEARED || v.step == DECIDER_STEP_ROOM || v.cleared == 0);
             CHECK(v.title_len <= 255 && v.body_len <= 1024 && v.location_len <= 512);
             CHECK(v.title == message + HEAD_BYTES && v.body == v.title + v.title_len);
             CHECK(v.location == v.body + v.body_len && v.location + v.location_len == message + length);
@@ -738,11 +739,11 @@ the_bytes_of_hello_are_fixed(void)
     static const unsigned char expected[32] = {
         0x4F, 0x41, 0x53, 0x4F, 0x02, 0x00, 0x02, 0x01, 0x04, 0x03, 0x00, 0x02,
         0x14, 0x13, 0x12, 0x11, 0x24, 0x23, 0x22, 0x21, 0x34, 0x33, 0x32, 0x31,
-        0x80, 0x00, 0x00, 0x00, 0x44, 0x43, 0x42, 0x41
+        0x80, 0x00, 0x52, 0x51, 0x44, 0x43, 0x42, 0x41
     };
     unsigned char *out = allocate(32);
 
-    decider_hello(out, 0x0102, 0x0304, 0x11121314, 0x21222324, 0x31323334, 0x41424344);
+    decider_hello(out, 0x0102, 0x0304, 0x11121314, 0x21222324, 0x31323334, 0x5152, 0x41424344);
     CHECK(memcmp(out, expected, 32) == 0);
     free(out);
 }

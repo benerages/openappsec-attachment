@@ -12,6 +12,7 @@
 ///       two-parts       answers the greeting in two parts, one directly after the other
 ///       more-descriptors  the same, and the second part has descriptors as well
 ///       old             knows only version 1
+///       older           knows no room for a body, and answers only the greeting without one
 ///       later           has no policy in the first 3 s
 ///       one-descriptor  leaves out the second ring
 /// X-Peer: head=go|pass|block|none; end=pass|block|none; wait=MS; status=N; form=N; flags=N; retry=N; title=, text= and
@@ -19,7 +20,9 @@
 /// not allowed, see send_bad. Without it, or without a name in it: head=pass, end=pass, status=403.
 /// For the body: clear=N clears up to N bytes, and more=MS after that time what has come by then. Without it, everything is
 /// cleared at once. early=pass|block with at=N decides after N bytes; find=TEXT blocks if the text is anywhere in the
-/// body; later=MS waits before the verdict at the end; rest=MS with at=N does not read for so long after N bytes, but
+/// body; room=N says after the head that there is room for so many bytes, and room-after=MS after that time that there is
+/// room for everything, which it otherwise says at once; tell=MS says again and again that the request waits;
+/// later=MS waits before the verdict at the end; rest=MS with at=N does not read for so long after N bytes, but
 /// shows that it is there; leave=N ends the connection after N bytes; sum=0 makes no checksum, for measurements.
 ///
 /// Writes one line to stdout for each message, also for its own ones (kind 9001): milliseconds, number of the
@@ -50,10 +53,10 @@
 #define ALL_SEALS (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)
 #define NEVER INT64_MAX
 
-typedef enum { ANSWER, SILENT, STOP, CLOSE, SLOW_GREETING, TWO_PARTS, MORE_DESCRIPTORS, OLD, LATER, ONE_DESCRIPTOR, MODES } Mode;
+typedef enum { ANSWER, SILENT, STOP, CLOSE, SLOW_GREETING, TWO_PARTS, MORE_DESCRIPTORS, OLD, OLDER, LATER, ONE_DESCRIPTOR, MODES } Mode;
 
 static const char *const mode_names[MODES] = {
-    "answer", "silent", "stop", "close", "slow-greeting", "two-parts", "more-descriptors", "old", "later", "one-descriptor"
+    "answer", "silent", "stop", "close", "slow-greeting", "two-parts", "more-descriptors", "old", "older", "later", "one-descriptor"
 };
 
 typedef struct {
@@ -65,6 +68,7 @@ typedef struct {
     int64_t read_from; ///< Does not read the ring before this time.
     int64_t shown_at; ///< When it has shown the last time that it is there.
     unsigned int messages;
+    unsigned int room_kib; ///< What the greeting says.
     int leaves; ///< A request wants the connection to end.
     void *there, *back;
     DeciderRing from_module; ///< The reader is that of the way back, with other sizes.
@@ -90,6 +94,9 @@ typedef struct {
     size_t tail_length;
     int is_early; ///< The verdict came before the end.
     int has_rested;
+    int64_t room_at; ///< When there is room for everything.
+    int64_t tell_at; ///< When the module hears again that the request waits.
+    uint64_t room;
 } Session;
 
 static Mode mode;
@@ -229,6 +236,7 @@ new_session(Connection *connection, uint32_t session)
     sessions[i].connection = connection;
     sessions[i].number = session;
     sessions[i].due[0] = sessions[i].due[1] = sessions[i].clear_at = NEVER;
+    sessions[i].room_at = sessions[i].tell_at = NEVER;
     sessions[i].crc = 0xFFFFFFFFu;
     return &sessions[i];
 }
@@ -353,6 +361,38 @@ send_verdict(const Session *session, int step, int verdict)
     return 1;
 }
 
+/// Says how many bytes of the body there is room for.
+static void
+send_room(Session *session, uint64_t room)
+{
+    unsigned char out[DECIDER_MAX_VERDICT];
+    size_t length = make_verdict(out, session->number, DECIDER_STEP_ROOM, DECIDER_CONTINUE, room);
+
+    if (!write_back(session->connection, out, length)) return;
+    session->room = room;
+    print_start(session->connection, session->number, 0x9001);
+    printf(" step=4 verdict=0 room=%llu\n", (unsigned long long)room);
+}
+
+/// Makes room as the options say. Returns the milliseconds until the next time.
+static int64_t
+make_room(Session *session)
+{
+    long tell = option_number(session, "tell", 0);
+    int64_t next;
+
+    if (session->room_at <= now()) {
+        session->room_at = NEVER;
+        send_room(session, UINT64_MAX);
+    }
+    if (session->tell_at <= now()) {
+        session->tell_at = now() + tell;
+        send_room(session, session->room);
+    }
+    next = session->room_at < session->tell_at ? session->room_at : session->tell_at;
+    return next == NEVER ? NEVER : next - now();
+}
+
 /// Sends what is not allowed before the verdict, or what has no effect. Returns if the verdict still follows.
 static int
 send_bad(const Session *session)
@@ -377,6 +417,10 @@ send_bad(const Session *session)
     } else if (strcmp(name, "cleared-too-much") == 0) {
         write_back(session->connection, out, length);
         length = make_verdict(out, session->number, DECIDER_STEP_CLEARED, DECIDER_CONTINUE, 1);
+        write_back(session->connection, out, length);
+    } else if (strcmp(name, "room-back") == 0) {
+        write_back(session->connection, out, length);
+        length = make_verdict(out, session->number, DECIDER_STEP_ROOM, DECIDER_CONTINUE, DECIDER_ROOM_KIB * 1024 - 1);
         write_back(session->connection, out, length);
     } else if (strcmp(name, "position") == 0) {
         __atomic_store_n((uint16_t *)(void *)((char *)session->connection->back + 76), 65535, __ATOMIC_RELEASE);
@@ -514,6 +558,7 @@ send_due(void)
 
         if (session->connection == NULL) continue;
         clear_body(session);
+        if (make_room(session) < next) next = 1;
         if (session->due[end] == NEVER) continue;
         if (session->gathers && !is_gathered(option_number(session, "gather", 0))) continue;
         if (session->due[end] > time) {
@@ -531,6 +576,14 @@ send_due(void)
             continue;
         }
         session->due[end] = NEVER;
+        if (verdict == DECIDER_CONTINUE && mode != OLDER) {
+            session->room_at = now() + option_number(session, "room-after", 0);
+            if (option_number(session, "tell", 0) > 0) session->tell_at = now();
+            if (option_number(session, "room", 0) > 0) send_room(session, (uint64_t)option_number(session, "room", 0));
+            make_room(session);
+        } else {
+            session->room_at = session->tell_at = NEVER;
+        }
         if (session->due[1] != NEVER) next = 0;
     }
     return (int)next;
@@ -734,8 +787,9 @@ answer_greeting(Connection *connection)
     struct cmsghdr *header;
 
     connection->answer_at = NEVER;
-    if (mode == OLD || (mode == LATER && now() - began_at < 3000)) {
+    if (mode == OLD || (mode == OLDER && connection->room_kib != 0) || (mode == LATER && now() - began_at < 3000)) {
         if (mode == OLD) refused[4] = refused[6] = 1;
+        if (mode == OLDER) refused[6] = DECIDER_WRONG_NUMBER;
         send(connection->fd, refused, sizeof(refused), MSG_NOSIGNAL);
         end_connection(connection, "the peer");
         return;
@@ -796,7 +850,9 @@ receive(Connection *connection)
     fields[1] = connection->greeting[8] | (unsigned int)connection->greeting[9] << 8;
     memcpy(ids, connection->greeting + 12, sizeof(ids));
     memcpy(&timeout, connection->greeting + 28, sizeof(timeout));
-    decider_hello(expected, (uint16_t)fields[0], (uint16_t)fields[1], ids[0], ids[1], ids[2], timeout);
+    connection->room_kib = connection->greeting[26] | (unsigned int)connection->greeting[27] << 8;
+    if (connection->room_kib != DECIDER_ROOM_KIB && mode != OLDER) fail("the greeting has no room for a body");
+    decider_hello(expected, (uint16_t)fields[0], (uint16_t)fields[1], ids[0], ids[1], ids[2], (uint16_t)connection->room_kib, timeout);
     if (memcmp(expected, connection->greeting, sizeof(expected)) != 0) fail("the greeting is not valid");
     fprintf(stderr, "connection %u began worker=%u workers=%u pid=%u timeout=%u\n",
         connection->number, fields[0], fields[1], ids[0], timeout);

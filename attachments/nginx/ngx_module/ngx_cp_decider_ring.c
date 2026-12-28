@@ -171,7 +171,7 @@ is_valid(const DeciderVerdict *v)
     if (v->flags > (DECIDER_FLAG_ID_HEADER | DECIDER_FLAG_ID_IN_LOCATION)) return 0;
     if (v->title_len > MAX_TITLE || v->body_len > MAX_BODY || v->location_len > MAX_LOCATION) return 0;
 
-    if (v->step == DECIDER_STEP_CLEARED) {
+    if (v->step == DECIDER_STEP_CLEARED || v->step == DECIDER_STEP_ROOM) {
         return v->verdict == DECIDER_CONTINUE && v->status == 0 && v->form == 0 && v->flags == 0
             && v->retry_after == 0 && v->title_len == 0 && v->body_len == 0 && v->location_len == 0;
     }
@@ -221,6 +221,7 @@ decider_hello(
     uint32_t pid,
     uint32_t uid,
     uint32_t gid,
+    uint16_t room_kib,
     uint32_t timeout_ms
 )
 {
@@ -228,7 +229,7 @@ decider_hello(
     observer_hello(out, worker, workers, pid, uid, gid);
     put(out + 4, PROTOCOL_VERSION, 2);
     out = put(out + 24, DECIDER_SEGMENTS, 2);
-    out = put(out, 0, 2);
+    out = put(out, room_kib, 2);
     put(out, timeout_ms, 4);
 }
 

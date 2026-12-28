@@ -22,6 +22,9 @@
 #define DECIDER_STEP_HEAD 1
 #define DECIDER_STEP_END 2
 #define DECIDER_STEP_CLEARED 3 // a part of the body can go on, no verdict yet
+#define DECIDER_STEP_ROOM 4 // there is room for more of the body at oas-agent, no verdict yet
+
+#define DECIDER_ROOM_KIB 16 // so much of a body goes to oas-agent before it says that there is more room
 
 #define DECIDER_CONTINUE 0
 #define DECIDER_PASS 1
@@ -33,6 +36,8 @@
 
 #define DECIDER_FLAG_ID_HEADER 1
 #define DECIDER_FLAG_ID_IN_LOCATION 2
+
+#define DECIDER_WRONG_NUMBER 3 // a status: a number of decider_hello is not allowed
 
 /// The side of the reader. The position is kept here and is never loaded from the shared memory.
 typedef struct {
@@ -47,7 +52,7 @@ typedef struct {
     uint16_t status, retry_after;
     char id[36];
     uint16_t title_len, body_len, location_len;
-    uint64_t cleared;
+    uint64_t cleared; ///< With #DECIDER_STEP_ROOM the room.
     const unsigned char *title, *body, *location;
 } DeciderVerdict;
 
@@ -88,7 +93,8 @@ decider_ring_in_use(const ObserverRing *ring);
 /// Status, form, flags, retry_after, id and the texts only have a meaning if the verdict is #DECIDER_BLOCK. With
 /// #DECIDER_STEP_CLEARED, cleared is how many bytes of the body, counted from its start, can go on; with the other
 /// steps it is 0. The caller keeps the number of each session and compares it: it never gets smaller, and is never more
-/// than what was sent.
+/// than what was sent. With #DECIDER_STEP_ROOM it is how many bytes of the body can be sent. This number never gets
+/// smaller either. If it is the one before, the request waits for a place at oas-agent.
 /// @param[in] message The copy that decider_ring_read made. It has to stay as long as the texts are used.
 /// @param[in] length The length of the message.
 /// @param[out] session The number of the session, any value.
@@ -102,6 +108,7 @@ decider_parse(const unsigned char *message, size_t length, uint32_t *session, De
 ///
 /// @brief Makes the 32 bytes that the module sends first, for OBSERVER_SEGMENTS segments to oas-agent and
 /// #DECIDER_SEGMENTS segments back.
+/// @param[in] room_kib #DECIDER_ROOM_KIB, or 0 if this side does not wait for #DECIDER_STEP_ROOM.
 ///
 void
 decider_hello(
@@ -111,6 +118,7 @@ decider_hello(
     uint32_t pid,
     uint32_t uid,
     uint32_t gid,
+    uint16_t room_kib,
     uint32_t timeout_ms
 );
 

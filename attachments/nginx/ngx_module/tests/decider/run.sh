@@ -953,7 +953,7 @@ def a_client_that_leaves_frees_everything():
     setup.finish_with(blocked=1, aborted=2 * len(PROTOCOLS), passed=2 * ("3" in PROTOCOLS))
 
 def an_answer_that_is_not_valid_ends_the_connection():
-    names = ("short", "kind", "twice", "cleared-first", "cleared-too-much", "position", "cleared-back")
+    names = ("short", "kind", "twice", "cleared-first", "cleared-too-much", "position", "room-back", "cleared-back")
     setup = Setup(configuration(location=RUST + "waf_agent_down block;"))
     for i, name in enumerate(names):
         seconds, answer = timed(setup.nginx.request, f"/bad/{name}", f"bad={name}; head=go; end=pass; later=2000",
@@ -994,6 +994,17 @@ def an_old_agent_is_logged_once():
     until(10, "the peer decides", lambda: setup.nginx.request("/x", "head=block")[0] == 403)
     lines = [line for line in setup.nginx.read().split("\n") if "oas-agent" in line]
     check(len(lines) == 1 and "stands" in lines[0], "the lines are", lines)
+
+def an_older_agent_gets_the_whole_body():
+    setup = Setup(bodies(), mode="older")
+    body = Body(size=1 << 20)
+    answers = together(setup.nginx.upload, [("1", f"/{mode}/older/{mode}/{i}", GO, body) for mode in ("on", "off") for i in range(4)])
+    check([a[0] for a in answers] == [200] * 8, "the statuses are", [a[0] for a in answers])
+    for session in setup.peer.finished("/older/", 8):
+        check(body_of(session) == (body.length, body.crc()), "at the peer", body_of(session))
+    # Each worker has asked once with the new greeting, and at once with the older one
+    check(len(setup.peer.began()) == 2, "the greetings are", len(setup.peer.began()))
+    setup.finish_with(passed=8)
 
 def rust_sites_need_no_cpp_agent():
     # The second socket of the peer is the one where the C++ agent takes registrations
@@ -1072,6 +1083,41 @@ def a_body_waits_for_its_verdict():
                     check(behind_got(name + "/block")[0][1] == 0, "a blocked request is complete at the server")
                 passed, blocked = passed + 1, blocked + 1
     setup.finish_with(passed=passed, blocked=blocked)
+
+def a_body_waits_for_room():
+    setup = Setup(bodies(timeout="1s"))
+    nginx, peer = setup.nginx, setup.peer
+    body = Body(size=1 << 20)
+    asked = []
+    for mode in "on", "off":
+        # Longer than the time of a step, because oas-agent has nothing to do for it
+        asked += [("1", f"/{mode}/room/{mode}/{i}", GO + f"room={first}; room-after=2500", body)
+                  for i, first in enumerate((0, 20000, 100000))]
+        # The whole body is there, and the peer says that its request waits
+        asked.append(("1", f"/{mode}/end/{mode}", GO + "later=2500; tell=300", body))
+        asked.append(("1", f"/{mode}/late/{mode}", GO + "later=2500", body))
+    if "2" in PROTOCOLS:
+        asked.append(("2", "/off/room/off/3", GO + "room=20000; room-after=2500", body))
+    before = time.monotonic()
+    answers = together(nginx.upload, asked)
+    check(time.monotonic() - before > 2.4, "they did not wait")
+    check([a[0] for a in answers] == [200] * len(asked), "the statuses are", [a[0] for a in answers])
+    for path in {path for _, path, _, _ in asked}:
+        path = path.split("/", 2)[2]
+        check(behind_got("/" + path) == [(body.length, 1, body.crc())], path, "at the server", behind_got("/" + path))
+    for mode in "on", "off":
+        for i, first in enumerate((16384, 20000, 100000)):
+            session, = peer.finished(f"/room/{mode}/{i}")
+            came = 0
+            for m in session:
+                if m.kind == VERDICT and m.fields.get("room") == str(2 ** 64 - 1):
+                    break
+                if m.kind == BODY:
+                    came += int(m.fields["length"])
+            check(came == first, "without more room came", came, "and not", first)
+            check(body_of(session) == (body.length, body.crc()), "at the peer", body_of(session))
+    # Only those are late whose requests do not wait
+    setup.finish_with(passed=len(asked) - 2, down_timeout=2)
 
 def the_end_of_a_stream_can_come_on_its_own():
     setup = Setup(bodies())
@@ -1604,9 +1650,9 @@ CASES = [
     an_answer_is_not_stored, a_further_pass_is_a_session, a_pass_after_the_answer_ends, new_requests_wait_for_the_greeting,
     a_reload_keeps_the_waiting_requests,
     an_old_worker_gives_its_place_back, the_end_of_a_worker_waits_for_the_registration_thread, a_client_that_leaves_frees_everything,
-    an_answer_that_is_not_valid_ends_the_connection, many_verdicts_at_once, an_old_agent_is_logged_once,
+    an_answer_that_is_not_valid_ends_the_connection, many_verdicts_at_once, an_old_agent_is_logged_once, an_older_agent_gets_the_whole_body,
     rust_sites_need_no_cpp_agent, without_the_engine_nothing_is_opened, the_numbers_add_up,
-    a_body_waits_for_its_verdict, the_end_of_a_stream_can_come_on_its_own, a_field_after_a_file_is_examined,
+    a_body_waits_for_its_verdict, a_body_waits_for_room, the_end_of_a_stream_can_come_on_its_own, a_field_after_a_file_is_examined,
     only_cleared_bytes_go_on, a_blocked_body_ends_the_connection_to_the_server,
     a_block_after_the_answer_of_the_server_sends_no_second_header, the_next_request_is_read_from_its_start,
     an_early_pass_sends_nothing_more, an_early_answer_of_the_server_passes, streams_are_not_held_back,
