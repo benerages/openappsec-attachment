@@ -39,7 +39,7 @@ chmod -R a+rX "$dir"
 docker network create --label "$label" "$label" >/dev/null
 
 cat > "$dir/driver.py" <<'EOF2'
-import collections, concurrent.futures, os, re, shlex, socket, subprocess, sys, threading, time, zlib
+import collections, concurrent.futures, itertools, os, re, shlex, socket, subprocess, sys, threading, time, zlib
 
 DIR, LABEL, NGINX_IMAGE = sys.argv[1:4]
 WANTED = sys.argv[4:]
@@ -324,7 +324,7 @@ with open(os.path.join(DIR, "data", "chunk"), "rb") as file:
 
 class Body:
     """A body of a beginning, so many bytes of CHUNK over and over, and an end. It is made while it is sent"""
-    count = 0
+    numbers = itertools.count(1) # each thread gets another one
 
     def __init__(self, begin=b"", size=0, end=b"", pieces=1, pause=0, pause_at_end=0):
         self.begin, self.size, self.end, self.pieces, self.pause, self.pause_at_end = begin, size, end, pieces, pause, pause_at_end
@@ -357,19 +357,19 @@ class Body:
 
     def shell(self):
         """The commands that write the same in the container of curl"""
-        Body.count += 1
-        name = os.path.join(DIR, "data", str(Body.count))
+        number = next(Body.numbers)
+        name = os.path.join(DIR, "data", str(number))
         for kind, content in (("begin", self.begin), ("end", self.end)):
             with open(f"{name}.{kind}", "wb") as file:
                 file.write(content)
             os.chmod(file.name, 0o644)
-        inside = f"/data/{Body.count}"
+        inside = f"/data/{number}"
         # head of this container is slow, so it only makes the last part
         whole = f"for i in $(seq {self.size // len(CHUNK)}); do cat /data/chunk; done; head -c {self.size % len(CHUNK)} /data/chunk"
         if self.pieces > 1:
             step = -(-self.size // self.pieces)
-            whole = f"{{ {whole}; }} > /tmp/{Body.count}; for i in $(seq 0 {self.pieces - 1}); do " \
-                    f"dd if=/tmp/{Body.count} bs={step} skip=$i count=1; sleep {self.pause}; done"
+            whole = f"{{ {whole}; }} > /tmp/{number}; for i in $(seq 0 {self.pieces - 1}); do " \
+                    f"dd if=/tmp/{number} bs={step} skip=$i count=1; sleep {self.pause}; done"
         return f"{{ cat {inside}.begin; {whole}; cat {inside}.end; sleep {self.pause_at_end}; }}"
 
 def multipart(size, last="value", **options):

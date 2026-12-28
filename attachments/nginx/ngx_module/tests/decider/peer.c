@@ -671,6 +671,7 @@ end_connection(Connection *connection, const char *side)
 static int
 read_all(Connection *connection)
 {
+    int count = 0;
     int result;
 
     if (connection->there == NULL) return 1;
@@ -686,7 +687,8 @@ read_all(Connection *connection)
     }
     while ((result = decider_ring_read(&connection->from_module, message, sizeof(message), &message_length)) == 1) {
         take_message(connection);
-        if (is_due) send_due();
+        // Also what is cleared goes out while messages come without an end
+        if (is_due || ++count % 64 == 0) send_due();
         is_due = 0;
         if (connection->read_from > now()) return 1;
         if (connection->leaves || (mode == CLOSE && ++connection->messages == (unsigned int)mode_value)) {
