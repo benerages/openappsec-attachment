@@ -292,9 +292,9 @@ option_is(const Session *session, const char *name, const char *expected)
 }
 
 static void
-print_start(const Connection *connection, uint32_t session, uint32_t kind)
+print_start(int64_t at, const Connection *connection, uint32_t session, uint32_t kind)
 {
-    printf("%lld %u %u %x", (long long)now(), connection->number, session, kind);
+    printf("%lld %u %u %x", (long long)at, connection->number, session, kind);
 }
 
 /// Writes a message to the module and wakes it. Returns 0 if there is no room.
@@ -342,6 +342,7 @@ send_verdict(const Session *session, int step, int verdict)
     char value[2048];
     char id[37];
     size_t length = make_verdict(out, session->number, step, verdict, 0);
+    int64_t at;
     int n;
     int i;
 
@@ -361,8 +362,10 @@ send_verdict(const Session *session, int step, int verdict)
     }
     snprintf(id, sizeof(id), "%08x-0000-4000-8000-%012x", session->connection->number, session->number);
     memcpy(out + 14, id, 36);
+    // The other side can go on before the line is written
+    at = now();
     if (!write_back(session->connection, out, length)) return 0;
-    print_start(session->connection, session->number, 0x9001);
+    print_start(at, session->connection, session->number, 0x9001);
     printf(" step=%d verdict=%d id=%s\n", step, verdict, id);
     return 1;
 }
@@ -373,10 +376,11 @@ send_room(Session *session, uint64_t room)
 {
     unsigned char out[DECIDER_MAX_VERDICT];
     size_t length = make_verdict(out, session->number, DECIDER_STEP_ROOM, DECIDER_CONTINUE, room);
+    int64_t at = now();
 
     if (!write_back(session->connection, out, length)) return;
     session->room = room;
-    print_start(session->connection, session->number, 0x9001);
+    print_start(at, session->connection, session->number, 0x9001);
     printf(" step=4 verdict=0 room=%llu\n", (unsigned long long)room);
 }
 
@@ -650,7 +654,7 @@ take_message(Connection *connection)
     message_at = 0;
     kind = (uint32_t)number(2);
     session_number = (uint32_t)number(4);
-    print_start(connection, session_number, kind);
+    print_start(now(), connection, session_number, kind);
     if (kind == 0x8005) {
         session = new_session(connection, session_number);
     } else if (kind != 0x8006) {
