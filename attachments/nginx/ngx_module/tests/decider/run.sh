@@ -1133,6 +1133,8 @@ def the_old_engine_starts_only_if_a_location_uses_it():
         (configuration(**every, more=f"location /a/ {{ location /a/b/ {{ {cpp} }} }}"), True),
         # Only locations count, and not a server for names that no site has
         (by_location + "server { listen 81; return 404; } }", False),
+        # An "if" is no location, although nginx keeps it like one
+        (by_location + "server { listen 81; if ($host = b.example.com) { return 301 http://a.example.com/; } return 404; } }", False),
         (by_location + "server { listen 81; location /b/ {} } }", True),
         (configuration(http=OFF, location=""), False),
         (configuration(location=""), True),

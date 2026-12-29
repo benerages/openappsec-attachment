@@ -29,7 +29,7 @@ waf_agent_down pass;                    # http, server, location: pass or block,
 
 If no location uses the agent of open-appsec, the module does nothing for it: there is no registration, no thread, no timer and no line in the log, and the agent does not have to be there. A location uses it if it has neither `waf_engine rust;` nor `cp-nano-nginx-attachment off;`, of its own or inherited. A reload changes this in either direction.
 
-A request that no location takes has the directives of its `server`. If the agent of open-appsec is meant for it, and no location uses that agent, the module starts for it with the first such request. A `server` that only has `return` never gets there. With `waf_engine rust;` in `http`, all of this goes to the new agent.
+A request that no location takes has the directives of its `server`. If the agent of open-appsec is meant for it, and no location uses that agent, the module starts for it with the first such request. A `server` that only has `return`, also inside an `if`, never gets there. With `waf_engine rust;` in `http`, all of this goes to the new agent.
 
 Of the body of a request, the module sends 4 KiB at first, and then as much as the agent has room for. The rest stays where nginx has it. So many uploads at the same time wait for each other in nginx, and none of them needs a place in the memory of the agent before its turn. An older agent does not say how much room it has, and gets each body at once.
 

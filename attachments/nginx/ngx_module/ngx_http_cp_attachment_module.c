@@ -531,8 +531,9 @@ ngx_cp_attachment_merge_conf(ngx_conf_t *configure, void *curr, void *next)
     ngx_conf_merge_uint_value(conf->engine, prev->engine, NGX_CP_ENGINE_CPP);
     ngx_conf_merge_uint_value(conf->agent_down, prev->agent_down, NGX_CP_AGENT_DOWN_PASS);
 
-    // Many servers have no location and only redirect, so what a server itself needs starts with its first request
-    if (conf->engine == NGX_CP_ENGINE_CPP && conf->enable != 0 && !is_server) main_conf->uses_cpp = 1;
+    // Many servers have no location and only redirect, so what a server itself needs starts with its first request.
+    // A place without a name is an "if" or a "limit_except" and has the engine of the place around it.
+    if (conf->engine == NGX_CP_ENGINE_CPP && conf->enable != 0 && !is_server && !place->noname) main_conf->uses_cpp = 1;
 
     // An engine from outside of the location is meant for all that are not switched off, so only its own counts
     if (conf->engine == NGX_CP_ENGINE_RUST && conf->enable == 0 && conf->engine_line != 0 && !is_server) {
