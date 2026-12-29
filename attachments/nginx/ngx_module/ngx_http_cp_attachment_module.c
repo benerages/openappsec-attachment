@@ -89,7 +89,7 @@ static char * ngx_cp_attachment_set_agent_socket(ngx_conf_t *cf, ngx_command_t *
 static char * ngx_cp_attachment_set_agent_timeout(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 
 ///
-/// @brief Sets the engine of a location, and notes in the main configuration that oas-agent is used.
+/// @brief Sets the engine of a location and notes its line, and in the main configuration that oas-agent is used.
 /// @param[in, out] cf NGINX configuration.
 /// @param[in, out] cmd NGINX command.
 /// @param[in, out] conf NGINX CP configuration.
@@ -145,6 +145,7 @@ struct sockaddr_un attachment_server; ///< NGINX CP attachments server socket.
 
 static ngx_event_t ngx_keep_alive_event;
 static ngx_int_t is_timer_active = 0;
+static ngx_int_t is_cpp_started = 0; ///< This worker has started what the C++ agent needs.
 static ngx_connection_t  dumb_connection;
 static ngx_msec_t keep_alive_interval_msec = 0;
 static ngx_msec_t timer_interval_msec = 10000;
@@ -393,7 +394,11 @@ ngx_cp_attachment_set_engine(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     ngx_cp_attachment_conf_t *main_conf = ngx_http_conf_get_module_main_conf(cf, ngx_http_cp_attachment_module);
     char *result = ngx_conf_set_enum_slot(cf, cmd, conf);
 
-    if (result == NGX_CONF_OK && ccf->engine == NGX_CP_ENGINE_RUST) main_conf->uses_rust = 1;
+    if (result != NGX_CONF_OK) return result;
+
+    ccf->engine_file = cf->conf_file->file.name;
+    ccf->engine_line = cf->conf_file->line;
+    if (ccf->engine == NGX_CP_ENGINE_RUST) main_conf->uses_rust = 1;
     return result;
 }
 
@@ -508,6 +513,11 @@ is_ngx_cp_async_mode_enabled_for_request(ngx_http_request_t *request)
 static char *
 ngx_cp_attachment_merge_conf(ngx_conf_t *configure, void *curr, void *next)
 {
+    ngx_http_core_loc_conf_t *place = ngx_http_conf_get_module_loc_conf(configure, ngx_http_core_module);
+    ngx_http_core_srv_conf_t *server = ngx_http_conf_get_module_srv_conf(configure, ngx_http_core_module);
+    ngx_cp_attachment_conf_t *main_conf =
+        ngx_http_conf_get_module_main_conf(configure, ngx_http_cp_attachment_module);
+    ngx_uint_t is_server = place == server->ctx->loc_conf[ngx_http_core_module.ctx_index];
     ngx_cp_attachment_conf_t *prev = curr;
     ngx_cp_attachment_conf_t *conf = next;
 
@@ -521,16 +531,21 @@ ngx_cp_attachment_merge_conf(ngx_conf_t *configure, void *curr, void *next)
     ngx_conf_merge_uint_value(conf->engine, prev->engine, NGX_CP_ENGINE_CPP);
     ngx_conf_merge_uint_value(conf->agent_down, prev->agent_down, NGX_CP_AGENT_DOWN_PASS);
 
-    // Once for a server or a location, and not again for each one inside of it
-    conf->is_warned = prev->is_warned;
-    if (conf->engine == NGX_CP_ENGINE_RUST && conf->enable == 0 && !conf->is_warned) {
-        ngx_conf_log_error(
+    // Many servers have no location and only redirect, so what a server itself needs starts with its first request
+    if (conf->engine == NGX_CP_ENGINE_CPP && conf->enable != 0 && !is_server) main_conf->uses_cpp = 1;
+
+    // An engine from outside of the location is meant for all that are not switched off, so only its own counts
+    if (conf->engine == NGX_CP_ENGINE_RUST && conf->enable == 0 && conf->engine_line != 0 && !is_server) {
+        ngx_log_error(
             NGX_LOG_WARN,
-            configure,
+            configure->log,
             0,
-            "\"waf_engine rust\" has no effect with \"cp-nano-nginx-attachment off\""
+            "\"waf_engine rust\" in %V:%ui has no effect in location \"%V\", "
+            "because \"cp-nano-nginx-attachment\" is off there",
+            &conf->engine_file,
+            conf->engine_line,
+            &place->name
         );
-        conf->is_warned = 1;
     }
 
     write_dbg(DBG_LEVEL_DEBUG, "Successfully set attachment module configuration in nginx configuration chain");
@@ -672,16 +687,93 @@ keep_alive_handler_out:
     }
 }
 
+///
+/// @brief Starts the timer of the keep alive signal to the C++ agent.
+/// @param[in] log The log of the timer.
+///
+static void
+start_keep_alive(ngx_log_t *log)
+{
+    ngx_keep_alive_event.handler = ngx_send_keep_alive;
+    ngx_keep_alive_event.log = log;
+    ngx_keep_alive_event.data = &dumb_connection;
+    ngx_keep_alive_event.cancelable = 1;
+    dumb_connection.fd = (ngx_socket_t) -1;
+    keep_alive_interval_msec = get_keep_alive_interval_msec();
+    if (keep_alive_interval_msec == 0) {
+        write_dbg(DBG_LEVEL_WARNING, "Invalid interval size: %u, set to default value: %d ", keep_alive_interval_msec, DEFAULT_KEEP_ALIVE_INTERVAL_MSEC);
+        keep_alive_interval_msec = DEFAULT_KEEP_ALIVE_INTERVAL_MSEC;
+    }
+
+    ngx_add_timer(&ngx_keep_alive_event, timer_interval_msec);
+    is_timer_active = 1;
+    write_dbg(
+        DBG_LEVEL_INFO,
+        "Timer successfully added. Keep alive interval: %d, timer interval: %d",
+        keep_alive_interval_msec,
+        timer_interval_msec
+    );
+}
+
+///
+/// @brief Prepares the asynchronous mode of the requests to the C++ agent, if it is in use.
+///
+static void
+start_async_mode(void)
+{
+    ngx_cp_init_env_async_mode();
+#ifdef NGINX_ASYNC_SUPPORTED
+    if (g_env_async_mode || is_async_mode_enabled) {
+        if (ngx_cp_async_init() != NGX_OK) {
+            write_dbg(DBG_LEVEL_WARNING, "Failed to initialize async connection management");
+        }
+    } else {
+        write_dbg(DBG_LEVEL_INFO, "Async mode disabled, skipping async connection management initialization");
+    }
+#else
+    write_dbg(DBG_LEVEL_INFO, "Nginx version does not support async mode");
+#endif
+}
+
+///
+/// @brief Starts what the C++ agent needs in this worker.
+/// @param[in] cycle NGINX cycle.
+///
+static void
+start_cpp(ngx_cycle_t *cycle)
+{
+    is_cpp_started = 1;
+    write_dbg(DBG_LEVEL_INFO, "entering init worker. ngx_exiting=%d", ngx_exiting);
+
+    // Worker number 0 will always exist.
+    // Therefore the single instance of the timer will be created and destroyed by it.
+    if (ngx_worker == 0) {
+        write_dbg(DBG_LEVEL_INFO, "Configured workers amount: %d", workers_amount_to_send);
+        start_keep_alive(cycle->log);
+        init_attachment_registration_thread();
+    }
+    start_async_mode();
+}
+
+void
+ngx_cp_attachment_need_cpp(void)
+{
+    if (is_cpp_started) return;
+    is_cpp_started = 1;
+
+    // The request registers its worker itself, as in each worker but number 0
+    start_keep_alive(ngx_cycle->log);
+    start_async_mode();
+}
+
 static ngx_int_t
 ngx_cp_attachment_init_worker(ngx_cycle_t *cycle)
 {
     ngx_core_conf_t *core_main_conf;
     ngx_cp_attachment_conf_t *attachment_conf;
-    ngx_cp_attachment_conf_t *observer_conf;
-    
-    init_global_logging_data();
+    ngx_cp_attachment_conf_t *main_conf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_cp_attachment_module);
 
-    write_dbg(DBG_LEVEL_INFO, "entering init worker. ngx_exiting=%d", ngx_exiting);
+    init_global_logging_data();
 
     attachment_conf = (ngx_cp_attachment_conf_t *)ngx_get_conf(cycle->conf_ctx, ngx_http_cp_attachment_module);
     if (attachment_conf && attachment_conf->num_of_workers) workers_amount_to_send = attachment_conf->num_of_workers;
@@ -697,73 +789,41 @@ ngx_cp_attachment_init_worker(ngx_cycle_t *cycle)
         write_dbg(DBG_LEVEL_DEBUG, "Auto-detection of CPU cores failed. Defaulting to a single worker process.");
         workers_amount_to_send = 1;
     }
-    // Worker number 0 will always exist.
-    // Therefore the single instance of the timer will be created and destroyed by it.
-    if (ngx_worker == 0) {
-        write_dbg(DBG_LEVEL_INFO, "Configured workers amount: %d", workers_amount_to_send);
-        ngx_keep_alive_event.handler = ngx_send_keep_alive;
-        ngx_keep_alive_event.log = cycle->log;
-        ngx_keep_alive_event.data = &dumb_connection;
-        ngx_keep_alive_event.cancelable = 1;
-        dumb_connection.fd = (ngx_socket_t) -1;
-        keep_alive_interval_msec = get_keep_alive_interval_msec();
-        if (keep_alive_interval_msec == 0) {
-            write_dbg(DBG_LEVEL_WARNING, "Invalid interval size: %u, set to default value: %d ", keep_alive_interval_msec, DEFAULT_KEEP_ALIVE_INTERVAL_MSEC);
-            keep_alive_interval_msec = DEFAULT_KEEP_ALIVE_INTERVAL_MSEC;
-        }
-
-        ngx_add_timer(&ngx_keep_alive_event, timer_interval_msec);
-        is_timer_active = 1;
-        write_dbg(
-            DBG_LEVEL_INFO,
-            "Timer successfully added. Keep alive interval: %d, timer interval: %d",
-            keep_alive_interval_msec,
-            timer_interval_msec
-        );
-
-        init_attachment_registration_thread();        
-    }
-
-    ngx_cp_init_env_async_mode();
-#ifdef NGINX_ASYNC_SUPPORTED
-    if (g_env_async_mode || is_async_mode_enabled) {
-        if (ngx_cp_async_init() != NGX_OK) {
-            write_dbg(DBG_LEVEL_WARNING, "Failed to initialize async connection management");
-        }
-    } else {
-        write_dbg(DBG_LEVEL_INFO, "Async mode disabled, skipping async connection management initialization");
-    }
-#else
-    write_dbg(DBG_LEVEL_INFO, "Nginx version does not support async mode");
-#endif
-
-    observer_conf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_cp_attachment_module);
-    ngx_cp_observer_init_worker(cycle, observer_conf != NULL ? &observer_conf->observer_socket : NULL);
+    if (main_conf != NULL && main_conf->uses_cpp) start_cpp(cycle);
+    ngx_cp_observer_init_worker(cycle, main_conf != NULL ? &main_conf->observer_socket : NULL);
     ngx_cp_decider_init_worker(cycle);
 
     return NGX_OK;
 }
 
+///
+/// @brief Ends what start_cpp or ngx_cp_attachment_need_cpp has started.
+///
 static void
-ngx_cp_attachment_fini_worker(ngx_cycle_t *cycle)
+stop_cpp(void)
 {
+    if (!is_cpp_started) return;
+    is_cpp_started = 0;
+
     write_dbg(DBG_LEVEL_INFO, "entering fini worker. is_timer_active=%d, ngx_exiting=%d", is_timer_active, ngx_exiting);
 
-    // only worker number 0 (always exists since it is worker number 1 is allowed to create
-    // the single instance of the timer and destroy it)
-    if (ngx_worker == 0) {
-        reset_attachment_registration();
-    
-        (void)cycle;
-        if (is_timer_active) ngx_del_timer(&ngx_keep_alive_event);
+    if (ngx_worker == 0) reset_attachment_registration();
+    if (is_timer_active) {
+        ngx_del_timer(&ngx_keep_alive_event);
         write_dbg(DBG_LEVEL_INFO, "Timer successfully deleted");
         is_timer_active = 0;
-
-        remove_attachment_metadata_file();
     }
+    if (ngx_worker == 0) remove_attachment_metadata_file();
 #ifdef NGINX_ASYNC_SUPPORTED
     ngx_cp_async_cleanup();
 #endif
+}
+
+static void
+ngx_cp_attachment_fini_worker(ngx_cycle_t *cycle)
+{
+    (void)cycle;
+    stop_cpp();
     ngx_cp_observer_fini_worker();
     ngx_cp_decider_fini_worker();
 }

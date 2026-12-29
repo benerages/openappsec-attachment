@@ -555,10 +555,24 @@ def wrong_directives_are_refused():
             accepted, text = nginx_t(*line)
             check(accepted == expected, line, "is", "accepted" if accepted else "refused", text)
             check("off" not in text, line, "gives a warning", text)
-    off = "cp-nano-nginx-attachment off;"
-    for line in ((path, "", off + "waf_engine rust;"), (path + off, "", "waf_engine rust;"), (path + "waf_engine rust;", off, "")):
+
+def a_warning_names_the_location():
+    path, rust = "waf_agent_socket /run/oas/agent.sock; ", "waf_engine rust;"
+    # Lines of nginx.conf, and the locations that a warning names, each with the line of its waf_engine
+    for line, expected in (
+        ((path, "", f"\n\n{rust}\n{OFF}\n"), [("/", 3)]), ((path, "", f"{OFF}\n{rust}\n"), [("/", 2)]),
+        ((path + OFF, "", rust), [("/", 1)]), ((path, OFF, rust), [("/", 1)]),
+        ((path, "", rust + OFF + "location /a/ { location /a/b/ {} }"), [("/", 1)]),
+        ((path, "", rust + OFF + "\nlocation /a/ {" + rust + "}"), [("/", 1), ("/a/", 2)]),
+        ((path + rust, "", "} location ~ ^/x\\.y$ {\n" + rust + OFF + "} location @z {" + OFF), [(r"^/x\.y$", 2)]),
+        ((path + rust, "", OFF), []), ((path + rust, OFF, ""), []), ((path + rust + OFF, "", ""), []),
+        ((path, rust + OFF, ""), []), ((path, rust, OFF + "location /a/ { cp-nano-nginx-attachment on; }"), []),
+    ):
         accepted, text = nginx_t(*line)
-        check(accepted and text.count("nginx: [warn]") == 1 and "waf_engine" in text, line, "gives", text)
+        found = sorted(warning for warning in text.split("\n") if warning.startswith("nginx: [warn]"))
+        wanted = sorted(f'"waf_engine rust" in /etc/nginx/nginx.conf:{number} has no effect in location "{name}", '
+                        'because "cp-nano-nginx-attachment" is off there' for name, number in expected)
+        check(accepted and len(found) == len(wanted) and all(w in f for f, w in zip(found, wanted)), line, "gives", text)
 
 def the_messages_have_their_fields():
     setup = Setup(configuration(http="large_client_header_buffers 8 64k;", workers=2, timeout="2500ms"))
@@ -1100,6 +1114,63 @@ def rust_sites_need_no_cpp_agent():
     until(10, "a request for the C++ agent registers", lambda: "other socket" in setup.peer.read())
     check(not setup.peer.sessions("/cpp/"), "the peer has a request of the C++ agent")
     setup.finish_with(blocked=20, passed=20)
+
+def threads(nginx, worker):
+    return int(re.search(r"^Threads:\s+(\d+)$", docker("exec", nginx.name, "cat", f"/proc/{worker}/status").stdout, re.M)[1])
+
+def every_location_is_rust(**options):
+    """The directive is in the locations, and the server has none"""
+    return configuration(**options).replace("access_log off;", "access_log off; waf_engine rust;")
+
+def the_old_engine_starts_only_if_a_location_uses_it():
+    every, cpp = dict(http="waf_engine rust;", location=""), "waf_engine cpp;"
+    by_location = every_location_is_rust().rstrip()[:-1]
+    # Each configuration comes by a reload after the one before
+    rows = [
+        (configuration(**every), False),
+        (configuration(**every, more=f"location /cpp/ {{ {cpp} }}"), True),
+        (configuration(**every, more=f"location /off/ {{ {OFF} }} location /both/ {{ {cpp} {OFF} }}"), False),
+        (configuration(**every, more=f"location /a/ {{ location /a/b/ {{ {cpp} }} }}"), True),
+        # Only locations count, and not a server for names that no site has
+        (by_location + "server { listen 81; return 404; } }", False),
+        (by_location + "server { listen 81; location /b/ {} } }", True),
+        (configuration(http=OFF, location=""), False),
+        (configuration(location=""), True),
+    ]
+    # The second socket of the peer is the one where the C++ agent takes registrations
+    folder = os.path.join(DIR, f"case{Setup.count + 1}")
+    setup = Setup(rows[0][0], other="cp-nano-attachment-registration", options=["-v", f"{folder}:/dev/shm/check-point"])
+    nginx, workers = setup.nginx, []
+    for number, (conf, starts) in enumerate(rows):
+        if number:
+            with open(os.path.join(folder, "nginx.conf"), "w") as file:
+                file.write(conf)
+            nginx.signal("HUP")
+        until(20, "only the new worker is there", lambda: len(nginx.workers()) == 1 and nginx.workers()[0] not in workers)
+        workers += nginx.workers()
+        until(10, "it answers", nginx.answers)
+        time.sleep(0.3)
+        count = threads(nginx, workers[-1])
+        check(count == (2 if starts else 1), "with configuration", number, "there are", count, "threads")
+    until(10, "it registers", lambda: "other socket" in setup.peer.read())
+    setup.finish()
+    # Not even a line in the log, from its start to its end
+    lines = [len(re.findall(rf"@ngx_.* pid {worker}\]", nginx.read())) for worker in workers]
+    check([count > 0 for count in lines] == [starts for _, starts in rows], "the lines are", lines)
+
+def a_request_to_a_server_itself_starts_the_old_engine():
+    # None of the locations takes the address of the last request, so the engine of the server counts
+    folder = os.path.join(DIR, f"case{Setup.count + 1}")
+    conf = every_location_is_rust(server="root /usr/share/nginx/html;").replace("location / ", "location /x/ ")
+    setup = Setup(conf, other="cp-nano-attachment-registration", options=["-v", f"{folder}:/dev/shm/check-point"])
+    check(setup.nginx.request("/x/1", "head=block")[0] == 403, "the request is not blocked")
+    check("@ngx_" not in setup.nginx.read() and "other socket" not in setup.peer.read(), "the old engine has started")
+    for i in range(2):
+        check(setup.nginx.request("/index.html")[0] == 200, "the page of the server does not come")
+    until(10, "it registers", lambda: "other socket" in setup.peer.read())
+    setup.finish_with(blocked=1)
+    check(setup.nginx.read().count("Timer successfully added") == 1, "the keep alive signal starts more or less than once")
+    check(setup.nginx.read().count("Timer successfully deleted") == 1, "the keep alive signal does not end")
 
 def descriptors(nginx):
     """What the only worker has open"""
@@ -1954,7 +2025,8 @@ def measure_uploads():
                       f"({100 * results[1][0] / results[0][0]:.0f} %)   {results[0][1]:.0f} {results[1][1]:.0f}", flush=True)
 
 CASES = [
-    wrong_directives_are_refused, the_messages_have_their_fields, a_blocked_head_needs_no_body, each_form_over_each_protocol,
+    wrong_directives_are_refused, a_warning_names_the_location, the_messages_have_their_fields,
+    a_blocked_head_needs_no_body, each_form_over_each_protocol,
     a_request_without_a_body_takes_either_step, the_agent_is_not_there, a_silent_agent_costs_the_time_once,
     other_requests_go_on, too_long_is_refused, satisfy_any_does_not_skip_the_check, error_page_does_not_replace_the_answer,
     an_answer_is_not_stored, a_further_pass_is_a_session, a_pass_after_the_answer_ends, new_requests_wait_for_the_greeting,
@@ -1963,7 +2035,8 @@ CASES = [
     a_client_can_close_its_sending_side,
     an_answer_that_is_not_valid_ends_the_connection, many_verdicts_at_once, a_chatty_agent_leaves_time_for_others,
     an_old_agent_is_logged_once, an_older_agent_gets_the_whole_body,
-    rust_sites_need_no_cpp_agent, without_the_engine_nothing_is_opened, the_numbers_add_up,
+    rust_sites_need_no_cpp_agent, the_old_engine_starts_only_if_a_location_uses_it,
+    a_request_to_a_server_itself_starts_the_old_engine, without_the_engine_nothing_is_opened, the_numbers_add_up,
     a_body_waits_for_its_verdict, a_body_waits_for_room, the_end_of_a_stream_can_come_on_its_own,
     a_small_body_without_a_length_is_examined, a_field_after_a_file_is_examined,
     only_cleared_bytes_go_on, a_blocked_body_ends_the_connection_to_the_server,

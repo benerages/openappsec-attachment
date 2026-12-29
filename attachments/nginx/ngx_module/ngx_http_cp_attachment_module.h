@@ -43,7 +43,9 @@ typedef struct {
     ngx_str_t observer_socket; ///< Path of the socket of oas-agent, only in the main configuration.
     ngx_uint_t engine; ///< Which agent decides about the requests (default: NGX_CP_ENGINE_CPP).
     ngx_uint_t agent_down; ///< What happens without a verdict of oas-agent (default: NGX_CP_AGENT_DOWN_PASS).
-    ngx_flag_t is_warned; ///< There was a warning that the engine is not used here.
+    ngx_str_t engine_file; ///< The file with waf_engine, if the directive is in this place itself.
+    ngx_uint_t engine_line; ///< Its line there, or 0 if the engine is inherited.
+    ngx_flag_t uses_cpp; ///< A location has NGX_CP_ENGINE_CPP, only in the main configuration.
     ngx_flag_t uses_rust; ///< A location names NGX_CP_ENGINE_RUST, only in the main configuration.
     ngx_str_t agent_socket; ///< Path of the socket of the deciding oas-agent, only in the main configuration.
     ngx_msec_t agent_timeout; ///< The time that oas-agent has for a step, only in the main configuration.
@@ -84,5 +86,11 @@ void ngx_cp_set_module_loc_conf(ngx_http_request_t *request, ngx_flag_t new_stat
 /// @returns ngx_int_t 1 if async mode is enabled, 0 if disabled.
 ///
 ngx_int_t is_ngx_cp_async_mode_enabled_for_request(ngx_http_request_t *request);
+
+///
+/// @brief Called for each request that the C++ agent gets. The first one starts what the agent needs in this worker, if
+/// no location uses the agent, and the request is for a server itself.
+///
+void ngx_cp_attachment_need_cpp(void);
 
 #endif // __NGX_HTTP_CP_ATTACHMENT_MODULE_H__

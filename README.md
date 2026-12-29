@@ -25,7 +25,11 @@ waf_engine rust;                        # http, server, location: cpp or rust, d
 waf_agent_down pass;                    # http, server, location: pass or block, default pass
 ```
 
-`waf_agent_down` counts if there is no verdict because the agent is not there or does not answer in time. With `pass` the request goes to the server without a verdict, with `block` the client gets 503. A request whose URI or whose header is over about 60,000 bytes is always answered with 414 or 431. `cp-nano-nginx-attachment off;` switches both agents off.
+`waf_agent_down` counts if there is no verdict because the agent is not there or does not answer in time. With `pass` the request goes to the server without a verdict, with `block` the client gets 503. A request whose URI or whose header is over about 60,000 bytes is always answered with 414 or 431. `cp-nano-nginx-attachment off;` switches both agents off. `nginx -t` and each start warn if `waf_engine rust;` stands in such a location itself, and name the location and the line. There is no warning if the location inherits `waf_engine rust;`, so it can be in `http`, with `off` in some of the locations.
+
+If no location uses the agent of open-appsec, the module does nothing for it: there is no registration, no thread, no timer and no line in the log, and the agent does not have to be there. A location uses it if it has neither `waf_engine rust;` nor `cp-nano-nginx-attachment off;`, of its own or inherited. A reload changes this in either direction.
+
+A request that no location takes has the directives of its `server`. If the agent of open-appsec is meant for it, and no location uses that agent, the module starts for it with the first such request. A `server` that only has `return` never gets there. With `waf_engine rust;` in `http`, all of this goes to the new agent.
 
 Of the body of a request, the module sends 4 KiB at first, and then as much as the agent has room for. The rest stays where nginx has it. So many uploads at the same time wait for each other in nginx, and none of them needs a place in the memory of the agent before its turn. An older agent does not say how much room it has, and gets each body at once.
 
@@ -50,6 +54,7 @@ Changes to upstream:
 - `attachments/nginx/ngx_module/ngx_cp_initializer.c`: messages from the time before the worker processes start go to the error output, not to the standard input, and only from the level "info" on. Before, `nginx -t` could hang if its input was a pipe.
 - `attachments/nginx/ngx_module/ngx_cp_observer.c`, `ngx_cp_observer_ring.c`: the copies for the new agent.
 - `attachments/nginx/ngx_module/ngx_cp_decider*.c`: the requests that the new agent decides about, and the page of a blocked request. nginx waits for the verdict with events. The tests are in `tests/decider/`, `run.sh` needs only the nginx image.
+- `attachments/nginx/ngx_module/ngx_http_cp_attachment_module.c`: the registration, the keep alive signal and the asynchronous mode start only if a location, or a request to a `server` itself, uses the agent of open-appsec.
 - `attachments/nginx/ngx_module/nginx_version_configuration.sh`: checks the certificate when it downloads nginx, and can use a source that is already there (`NGINX_SOURCE_DIR`).
 
 ---

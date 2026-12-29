@@ -1857,6 +1857,7 @@ ngx_http_cp_req_header_handler(ngx_http_request_t *request)
         conf = ngx_http_get_module_loc_conf(request, ngx_http_cp_attachment_module);
         if (conf->engine == NGX_CP_ENGINE_RUST && conf->enable != 0) return ngx_cp_decider_handler(request);
         ngx_cp_decider_release(request);
+        if (conf->enable != 0) ngx_cp_attachment_need_cpp();
     }
 
 #ifdef NGINX_ASYNC_SUPPORTED
