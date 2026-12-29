@@ -1491,6 +1491,10 @@ def the_path_is_the_one_that_led_to_the_location():
         sessions = setup.peer.finished(sent.replace("%", "%25").replace("=", "%3D"), len(paths))
         starts = [session[0].fields for session in sessions]
         check([start["parsed_uri"].replace("%20", " ") for start in starts] == paths, sent, "has the paths", starts)
+        # Only a pass after a session of the same request is a further one, so that the first one counts as a request
+        further = [False] + [True] * (len(paths) - 1)
+        check([start["flags"] == "1" for start in starts] == further and
+              [bool(done(session)[0] & FURTHER) for session in sessions] == further, sent, "has the flags", sessions)
         if server is not None:
             until(10, f"the server has {server}", lambda: behind_saw(server))
     setup.finish()

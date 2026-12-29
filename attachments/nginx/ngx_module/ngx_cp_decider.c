@@ -917,6 +917,7 @@ end_pass(Decision *d, ngx_uint_t status, ngx_flag_t is_answered)
     if (!d->listed) return;
     ngx_rbtree_delete(&sessions, &d->node);
     d->listed = 0;
+    d->had_session = 1;
     send_done(d, status);
 }
 
@@ -1035,7 +1036,7 @@ begin_pass(Decision *d)
     d->sent = d->cleared = 0;
     d->active = 1;
     d->no_room = d->went_on = d->ended = d->waits = d->decided = d->answer_due = d->is_answer = 0;
-    d->further = r->internal;
+    d->further = d->had_session;
     d->has_body = ngx_cp_decider_body_begin(d);
     counters[SESSIONS]++;
     counters[OPEN]++;

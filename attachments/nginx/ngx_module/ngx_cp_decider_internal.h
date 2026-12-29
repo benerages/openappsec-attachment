@@ -80,7 +80,8 @@ typedef struct {
     unsigned ended:1; ///< The end is in the ring.
     unsigned waits:1; ///< The access phase waits for a verdict.
     unsigned decided:1; ///< This pass goes on, and the access phase calls the handler once more.
-    unsigned further:1; ///< A pass after an internal redirect.
+    unsigned had_session:1; ///< oas-agent knows the request from an earlier pass.
+    unsigned further:1; ///< A pass after such an earlier one.
     unsigned has_body:1;
     unsigned answer_due:1; ///< The next response header is replaced by the answer.
     unsigned is_answer:1; ///< The response header is the one of the answer.
