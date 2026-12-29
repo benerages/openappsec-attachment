@@ -1508,7 +1508,8 @@ def a_later_part_of_an_earlier_body_does_not_go_on():
 
 def redirects():
     nowhere = "proxy_pass http://127.0.0.1:1;"
-    return configuration(server="rewrite ^/server/(.*) /new/$1; rewrite ^/server-break/(.*) /new/$1 break;", more=f"""
+    server = "rewrite ^/server/(.*) /new/$1; rewrite ^/server-break/(.*) /new/$1 break; error_page 400 /new/bad;"
+    return configuration(server=server, more=f"""
         location /new/ {{ {RUST} {BEHIND} }}
         location /break/ {{ {RUST} rewrite ^ /inside break; {BEHIND} }}
         location /last/ {{ {RUST} rewrite ^/last/(.*) /new/$1 last; }}
@@ -1564,6 +1565,13 @@ def the_path_is_the_one_that_led_to_the_location():
             check(start.fields["flags"] == str(int(i > 0)) and bool(done(session)[0] & FURTHER) == (i > 0), sent, "has the flags", start)
         if server is not None:
             until(10, f"the server has {server}", lambda: behind_saw(server))
+    # nginx refuses a request without a host before it looks for a location, and the page for it is the first one
+    with setup.nginx.connect() as s:
+        s.sendall(b"GET /x/../bad//a%20b?q=1 HTTP/1.1\r\nX-Peer: head=pass\r\n\r\n")
+        check(read_answer(s)[0] == 400, "a request without a host")
+    session, = setup.peer.finished("/bad//")
+    got = session[0].fields["parsed_uri"], session[0].earlier, session[0].fields["flags"]
+    check(got == ("/new/bad", ["0:/bad/a b"], "0"), "a request without a host has", got)
     # Only the last pass has the status that the client gets
     check(setup.nginx.request("/refused/a", "head=pass")[0] == 401, "the status of a login")
     check([done(session)[2] for session in setup.peer.finished("/refused/a", 2)] == [0, 401], "the statuses are wrong")

@@ -1016,6 +1016,29 @@ find_paths(const ngx_http_request_t *r)
     return NULL;
 }
 
+/// @brief Gives the path of the client before the request has had any location. nginx can have led it already to the page for
+/// an error in its head. Then the parser of nginx reads the address once more, and writes only to a copy.
+/// @returns NGX_OK or NGX_ERROR.
+static ngx_int_t
+get_first_path(ngx_http_request_t *r, ngx_str_t *path)
+{
+    ngx_http_core_srv_conf_t *conf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+    ngx_http_request_t copy;
+
+    *path = r->uri;
+    if (r->valid_unparsed_uri || r->unparsed_uri.len == 0) return NGX_OK;
+
+    copy = *r;
+    copy.uri_start = r->unparsed_uri.data;
+    copy.uri_end = r->unparsed_uri.data + r->unparsed_uri.len;
+    copy.uri_ext = copy.args_start = NULL;
+    copy.uri.len = r->unparsed_uri.len + 1;
+    copy.uri.data = ngx_pnalloc(r->pool, copy.uri.len);
+    if (copy.uri.data == NULL || ngx_http_parse_complex_uri(&copy, conf->merge_slashes) != NGX_OK) return NGX_ERROR;
+    *path = copy.uri;
+    return NGX_OK;
+}
+
 ngx_int_t
 ngx_cp_decider_keep_path(ngx_http_request_t *r)
 {
@@ -1031,7 +1054,7 @@ ngx_cp_decider_keep_path(ngx_http_request_t *r)
         cleanup->handler = handle_paths_cleanup;
         paths = cleanup->data;
         ngx_memzero(paths, sizeof(*paths));
-        paths->first.text = r->uri;
+        if (get_first_path(r, &paths->first.text) != NGX_OK) return NGX_HTTP_INTERNAL_SERVER_ERROR;
         paths->last = &paths->first;
     } else if (location->named) {
         // No path led to a location with a name, so the one before stays
