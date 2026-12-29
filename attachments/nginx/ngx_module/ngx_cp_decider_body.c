@@ -392,6 +392,7 @@ copy_buffer(ngx_http_request_t *r, DeciderBody *body, ngx_buf_t *buf)
     return NGX_OK;
 }
 
+/// @brief How much waits for the server. Bytes in a frame can be missing here, at most those of one buffer.
 static uint64_t
 count_busy(const DeciderBody *body)
 {
@@ -405,12 +406,27 @@ count_busy(const DeciderBody *body)
     return bytes;
 }
 
+/// @brief Finds the position from which on nginx can still read the blocks. The filters for HTTP/2 move the begin of what is
+/// left in a buffer when they make a frame of it, and the frame waits for the connection then. A buffer is only empty
+/// when nginx has sent all of its frames, in their order. So the first one that is not empty counts from its start.
+static uint64_t
+begin_of_busy(const DeciderBody *body)
+{
+    const ngx_chain_t *link;
+    uint64_t bytes = 0;
+
+    for (link = body->busy; link != NULL; link = link->next) {
+        if (link->buf->tag == OWN_TAG) bytes += (uint64_t)(link->buf->end - link->buf->start);
+    }
+    return body->passed - bytes;
+}
+
 /// @brief Takes back the blocks that both the server and oas-agent have got.
 static void
 free_blocks(Decision *d)
 {
     DeciderBody *body = &d->body;
-    uint64_t gone = body->passed - count_busy(body);
+    uint64_t gone = begin_of_busy(body);
     BodyBlock *block;
 
     if (!ngx_cp_decider_is_final(d)) gone = ngx_min(gone, d->sent);
