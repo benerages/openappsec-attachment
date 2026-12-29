@@ -69,6 +69,7 @@ typedef struct {
     ngx_uint_t segments; ///< What the head takes in the ring.
     ngx_uint_t messages; ///< How many messages had come when the timer began.
     uint64_t sent; ///< Bytes of the body that are in the ring.
+    uint64_t room; ///< Bytes of the body that oas-agent takes. What is behind them stays where nginx has it.
     uint64_t cleared; ///< Bytes of the body that can go on.
     unsigned active:1; ///< The pass has begun, and no other engine has taken over.
     unsigned listed:1; ///< In the tree. The start was written, and the end of the session was not.
@@ -172,7 +173,9 @@ void
 ngx_cp_decider_body_free(Decision *d);
 
 ///
-/// @brief Checks if nginx has stopped reading because oas-agent clears nothing.
+/// @brief Checks if it is the turn of oas-agent: it has no room for bytes that are there, or nginx has stopped reading
+/// because it clears nothing. It says again and again that a request waits for room, so the time of a step runs. This
+/// timer also keeps a worker that has to end until its requests are done.
 ///
 ngx_flag_t
 ngx_cp_decider_body_is_full(const Decision *d);
