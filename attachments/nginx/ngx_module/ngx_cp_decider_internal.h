@@ -11,6 +11,7 @@
 #include <ngx_http.h>
 
 #include "ngx_cp_decider_answer.h"
+#include "ngx_cp_decider_message.h"
 #include "ngx_cp_observer_ring.h"
 
 /// From STATE_PASS on, a state is final.
@@ -64,6 +65,8 @@ typedef struct {
     ngx_event_t still; ///< Stops the time of the client when the whole body is there.
     ngx_event_t timer;
     ngx_http_request_t *request;
+    DeciderPaths *paths;
+    ngx_str_t path; ///< The path of this pass.
     State state;
     uint32_t session; ///< The number of the session, once it is listed.
     ngx_uint_t segments; ///< What the head takes in the ring.
@@ -76,10 +79,13 @@ typedef struct {
     unsigned queued:1; ///< In one of the queues.
     unsigned no_room:1; ///< It has found the ring full.
     unsigned went_on:1; ///< oas-agent has said "go on".
+    unsigned heard_of_room:1; ///< It has said how much room there is, also if nothing has changed.
     unsigned ended:1; ///< The end is in the ring.
     unsigned waits:1; ///< The access phase waits for a verdict.
     unsigned decided:1; ///< This pass goes on, and the access phase calls the handler once more.
-    unsigned further:1; ///< A pass after an internal redirect.
+    unsigned had_session:1; ///< oas-agent has got the request, in this pass or in an earlier one.
+    unsigned is_sent:1; ///< The same for the last pass alone.
+    unsigned further:1; ///< A pass after such an earlier one.
     unsigned has_body:1;
     unsigned answer_due:1; ///< The next response header is replaced by the answer.
     unsigned is_answer:1; ///< The response header is the one of the answer.

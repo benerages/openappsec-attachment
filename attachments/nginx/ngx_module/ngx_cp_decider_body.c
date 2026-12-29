@@ -208,7 +208,7 @@ ngx_cp_decider_body_is_left(const Decision *d)
 ObserverResult
 ngx_cp_decider_body_write(Decision *d, ObserverRing *ring, ngx_flag_t has_room)
 {
-    DeciderHead head = { ring, NULL, d->session, d->further, d->has_body };
+    DeciderHead head = { ring, NULL, NULL, 0, d->session, d->further, d->has_body };
     ObserverResult result;
     Piece piece;
 

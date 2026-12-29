@@ -39,6 +39,7 @@
 #define MAX_WAKES 16 ///< So many times it reads bytes that only wake it, before others have their turn.
 #define MAX_PIECES 8 ///< In one turn, so that others have theirs.
 #define COUNTERS_MSEC 5000
+#define NEWEST_GREETING (DECIDER_ROOM_KIB | DECIDER_EARLIER_PATHS)
 #define FIRST_PAUSE_MSEC 100
 #define LAST_PAUSE_MSEC 1000
 
@@ -55,7 +56,7 @@ typedef enum { PEER_AWAY, PEER_GREETING, PEER_READY } PeerState;
 static struct {
     PeerState state;
     ngx_uint_t number; ///< A new one for each attempt.
-    uint16_t room_kib; ///< As in the greeting: 0 if oas-agent is older and does not know it.
+    uint16_t room_kib; ///< As in the greeting. An older oas-agent does not know the mark for the paths, or no room at all.
     ngx_connection_t *connection;
     unsigned char answer[DECIDER_READY_BYTES];
     size_t answered;
@@ -208,6 +209,7 @@ take_verdict(uint32_t session, const DeciderVerdict *verdict)
     if (verdict->step == DECIDER_STEP_ROOM) {
         if (!d->went_on || verdict->cleared < d->room) return 0;
         d->room = verdict->cleared;
+        d->heard_of_room = 1;
         // It also comes while the request waits for a place, so that its time begins again
         if (d->timer.timer_set) ngx_cp_decider_start_timer(d);
         ngx_cp_decider_queue_body(d);
@@ -269,6 +271,13 @@ ngx_cp_decider_start_timer(Decision *d)
     ngx_add_timer(&d->timer, step_msec);
 }
 
+/// @brief Checks if oas-agent takes the paths that a request had before. As long as the greeting has no answer, it can.
+static ngx_flag_t
+knows_paths(void)
+{
+    return (peer.room_kib & DECIDER_EARLIER_PATHS) != 0;
+}
+
 /// @brief Writes the head of a request that waits in the queue, all of it or nothing.
 /// @returns NGX_OK, NGX_AGAIN if there is no room, or NGX_ERROR if the connection has ended.
 static ngx_int_t
@@ -290,7 +299,7 @@ send_head(Decision *d)
     do {
         if (++last_session == 0) last_session = 1;
     } while (find_session(last_session) != NULL);
-    head = (DeciderHead) { &peer.to_agent, NULL, last_session, d->further, d->has_body };
+    head = (DeciderHead) { &peer.to_agent, NULL, d->paths, knows_paths(), last_session, d->further, d->has_body };
     if (ngx_cp_decider_write_head(d->request, &head) != OBSERVER_WRITTEN) {
         end_connection("a head does not fit into the ring");
         return NGX_ERROR;
@@ -300,7 +309,8 @@ send_head(Decision *d)
     ngx_queue_remove(&d->queue);
     d->queued = 0;
     d->session = last_session;
-    d->room = peer.room_kib != 0 ? (uint64_t)peer.room_kib * 1024 : UINT64_MAX;
+    d->had_session = d->is_sent = 1;
+    d->room = peer.room_kib != 0 ? (uint64_t)(peer.room_kib & ~DECIDER_EARLIER_PATHS) * 1024 : UINT64_MAX;
     d->node.key = last_session;
     ngx_rbtree_insert(&sessions, &d->node);
     d->listed = 1;
@@ -564,7 +574,7 @@ close_descriptors(void)
 
 /// @brief Reads what is there of the answer to the greeting. The descriptors come with its first bytes.
 /// @returns NGX_OK if the connection stands, NGX_AGAIN if bytes are missing, NGX_DECLINED if oas-agent can be an older one
-/// that knows no room for a body, or NGX_ERROR.
+/// that knows less than the greeting says, or NGX_ERROR.
 static ngx_int_t
 receive_answer(void)
 {
@@ -642,7 +652,8 @@ greet_older(void)
     ngx_close_connection(peer.connection);
     peer.connection = NULL;
     peer.state = PEER_AWAY;
-    peer.room_kib = 0;
+    // First without the paths, then also without room for a body
+    peer.room_kib = knows_paths() ? DECIDER_ROOM_KIB : 0;
     close_descriptors();
     stop_event(&attempt_timer);
     connect_to_agent();
@@ -757,7 +768,7 @@ end_connection(const char *reason)
 
     if (state == PEER_AWAY) return;
     peer.state = PEER_AWAY;
-    peer.room_kib = DECIDER_ROOM_KIB; // the next one can be a newer one
+    peer.room_kib = NEWEST_GREETING; // the next one can be a newer one
     if (state == PEER_READY) {
         ngx_log_error(ngx_exiting || ngx_terminate ? NGX_LOG_NOTICE : NGX_LOG_ERR, ngx_cycle->log, 0,
             "the connection to oas-agent has ended: %s", reason);
@@ -821,7 +832,7 @@ ngx_cp_decider_init_worker(ngx_cycle_t *cycle)
     address.sun_family = AF_UNIX;
     memcpy(address.sun_path, conf->agent_socket.data, conf->agent_socket.len);
     step_msec = conf->agent_timeout;
-    peer.room_kib = DECIDER_ROOM_KIB;
+    peer.room_kib = NEWEST_GREETING;
     find_upstream_modules(cycle);
 
     no_connection.fd = (ngx_socket_t)-1;
@@ -848,7 +859,7 @@ ngx_cp_decider_fini_worker(void)
 
 // ---------------------------------------------------------------- requests
 
-/// @brief The time for a step is over. A verdict that is there already still counts.
+/// @brief The time for a step is over. What is there already still counts, also if it only says that the request waits.
 static void
 handle_step_timer(ngx_event_t *event)
 {
@@ -856,9 +867,10 @@ handle_step_timer(ngx_event_t *event)
     State state = d->state;
     uint64_t cleared = d->cleared;
 
+    d->heard_of_room = 0;
     ngx_cp_decider_read_now();
     if (ngx_cp_decider_is_final(d)) return;
-    if (d->state != state || d->cleared != cleared) {
+    if (d->state != state || d->cleared != cleared || d->heard_of_room) {
         // The next step has begun
         if (d->queued || d->state == STATE_END || ngx_cp_decider_body_is_full(d)) ngx_cp_decider_start_timer(d);
         return;
@@ -874,6 +886,25 @@ handle_step_timer(ngx_event_t *event)
     if (peer.state == PEER_READY && peer.messages == d->messages) end_connection("oas-agent does not answer");
 }
 
+static void
+send_answer(ngx_http_request_t *r, Decision *d);
+
+/// @brief Checks if nginx waits for its connection to the server behind before it reads more of the body.
+static ngx_flag_t
+is_connecting(const ngx_http_request_t *r)
+{
+    return r->reading_body && r->upstream != NULL && r->upstream->cleanup != NULL && !r->upstream->request_sent;
+}
+
+/// @brief Ends the attempt to connect to the server behind. The request is still there after it.
+static void
+end_connecting(ngx_http_request_t *r)
+{
+    // nginx takes one away, as at the end of the request
+    r->main->count++;
+    (*r->upstream->cleanup)(r);
+}
+
 /// @brief Goes on with a request after its decision, as nginx does it after an event of the client.
 static void
 handle_wake(ngx_event_t *event)
@@ -885,7 +916,14 @@ handle_wake(ngx_event_t *event)
     // An event of the client can have been faster. A pass after the answer waits as well, but it reads no body.
     if (!d->waits && (!ngx_cp_decider_body_waits(d) || r->done)) return;
     ngx_http_set_log_request(c->log, r);
-    if (d->waits) r->write_event_handler(r); else r->read_event_handler(r);
+    if (d->waits) {
+        r->write_event_handler(r);
+    } else if (ngx_cp_decider_is_final(d) && !ngx_cp_decider_is_passing(r, d) && is_connecting(r)) {
+        end_connecting(r);
+        send_answer(r, d);
+    } else {
+        r->read_event_handler(r);
+    }
     // The request can be gone here
     ngx_http_run_posted_requests(c);
 }
@@ -959,15 +997,109 @@ ngx_cp_decider_release(ngx_http_request_t *r)
     if (d != NULL && d->active) end_pass(d, r->err_status, 1);
 }
 
+/// @brief Marks the paths among the cleanups of the request. An internal redirect clears the contexts of the modules, but
+/// not these.
+static void
+handle_paths_cleanup(void *data)
+{
+    (void)data;
+}
+
+static DeciderPaths *
+find_paths(const ngx_http_request_t *r)
+{
+    ngx_pool_cleanup_t *cleanup;
+
+    for (cleanup = r->pool->cleanup; cleanup != NULL; cleanup = cleanup->next) {
+        if (cleanup->handler == handle_paths_cleanup) return cleanup->data;
+    }
+    return NULL;
+}
+
+/// @brief Gives the path of the client before the request has had any location. nginx can have led it already to the page for
+/// an error in its head. Then the parser of nginx reads the address once more, and writes only to a copy.
+/// @returns NGX_OK or NGX_ERROR.
+static ngx_int_t
+get_first_path(ngx_http_request_t *r, ngx_str_t *path)
+{
+    ngx_http_core_srv_conf_t *conf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+    ngx_http_request_t copy;
+
+    *path = r->uri;
+    if (r->valid_unparsed_uri || r->unparsed_uri.len == 0) return NGX_OK;
+
+    copy = *r;
+    copy.uri_start = r->unparsed_uri.data;
+    copy.uri_end = r->unparsed_uri.data + r->unparsed_uri.len;
+    copy.uri_ext = copy.args_start = NULL;
+    copy.uri.len = r->unparsed_uri.len + 1;
+    copy.uri.data = ngx_pnalloc(r->pool, copy.uri.len);
+    if (copy.uri.data == NULL || ngx_http_parse_complex_uri(&copy, conf->merge_slashes) != NGX_OK) return NGX_ERROR;
+    *path = copy.uri;
+    return NGX_OK;
+}
+
+ngx_int_t
+ngx_cp_decider_keep_path(ngx_http_request_t *r)
+{
+    const ngx_http_core_loc_conf_t *location = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    ngx_pool_cleanup_t *cleanup;
+    DeciderPaths *paths;
+
+    if (r != r->main) return NGX_DECLINED;
+    paths = find_paths(r);
+    if (paths == NULL) {
+        cleanup = ngx_pool_cleanup_add(r->pool, sizeof(DeciderPaths));
+        if (cleanup == NULL) return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        cleanup->handler = handle_paths_cleanup;
+        paths = cleanup->data;
+        ngx_memzero(paths, sizeof(*paths));
+        if (get_first_path(r, &paths->first.text) != NGX_OK) return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        paths->last = &paths->first;
+    } else if (location->named) {
+        // No path led to a location with a name, so the one before stays
+        return NGX_DECLINED;
+    }
+    paths->now = r->uri;
+    return NGX_DECLINED;
+}
+
+/// @brief Keeps the path of the last session before the next one begins.
+static ngx_int_t
+keep_session(Decision *d)
+{
+    DeciderPaths *paths = d->paths;
+    DeciderPath *path = paths->last;
+
+    if (!d->is_sent) return NGX_OK;
+    d->is_sent = 0;
+    if (path->had_session || path->text.len != d->path.len || ngx_memcmp(path->text.data, d->path.data, d->path.len) != 0) {
+        path = ngx_pcalloc(d->request->pool, sizeof(DeciderPath));
+        if (path == NULL) return NGX_ERROR;
+        path->text = d->path;
+        paths->last->next = path;
+        paths->last = path;
+    }
+    path->had_session = 1;
+    path->has_passed = d->state == STATE_PASS;
+    return NGX_OK;
+}
+
 /// @brief Gives the status for a request with a URI or a header that is too long to be examined, or 0.
 static ngx_uint_t
-check_lengths(const ngx_http_request_t *r)
+check_lengths(const Decision *d)
 {
+    const ngx_http_request_t *r = d->request;
+    size_t length = r->unparsed_uri.len + d->paths->now.len;
+    const DeciderPath *path;
     const ngx_list_part_t *part;
     const ngx_table_elt_t *header;
     ngx_uint_t i;
 
-    if (r->unparsed_uri.len + r->uri.len > MAX_TEXT) return NGX_HTTP_REQUEST_URI_TOO_LARGE;
+    if (ngx_cp_decider_has_earlier(d->paths)) {
+        for (path = &d->paths->first; path != NULL; path = path->next) length += path->text.len;
+    }
+    if (length > MAX_TEXT) return NGX_HTTP_REQUEST_URI_TOO_LARGE;
     for (part = &r->headers_in.headers.part; part != NULL; part = part->next) {
         for (header = part->elts, i = 0; i < part->nelts; i++) {
             if (header[i].key.len + header[i].value.len > MAX_TEXT) return NGX_CP_HTTP_HEADER_TOO_LARGE;
@@ -981,15 +1113,16 @@ static void
 begin_pass(Decision *d)
 {
     ngx_http_request_t *r = d->request;
-    ngx_uint_t status = check_lengths(r);
+    ngx_uint_t status = check_lengths(d);
     DeciderHead count;
 
+    d->path = d->paths->now;
     d->state = STATE_CONNECTING;
     d->segments = 0;
     d->sent = d->cleared = 0;
     d->active = 1;
     d->no_room = d->went_on = d->ended = d->waits = d->decided = d->answer_due = d->is_answer = 0;
-    d->further = r->internal;
+    d->further = d->had_session;
     d->has_body = ngx_cp_decider_body_begin(d);
     counters[SESSIONS]++;
     counters[OPEN]++;
@@ -997,7 +1130,7 @@ begin_pass(Decision *d)
     if (peer.connection != NULL) peer.connection->idle = 0;
 
     // The headers are not too long here, so only the start can be
-    count = (DeciderHead) { NULL, &d->segments, 0, d->further, d->has_body };
+    count = (DeciderHead) { NULL, &d->segments, d->paths, knows_paths(), 0, d->further, d->has_body };
     if (status == 0 && ngx_cp_decider_write_head(r, &count) != OBSERVER_WRITTEN) status = NGX_HTTP_REQUEST_URI_TOO_LARGE;
     if (status == 0 && d->segments > MAX_HEAD_SEGMENTS) status = NGX_CP_HTTP_HEADER_TOO_LARGE;
     if (status != 0) {
@@ -1140,7 +1273,10 @@ ngx_cp_decider_handler(ngx_http_request_t *r)
         prepare_event(&d->timer, handle_step_timer, 0);
         cleanup->handler = handle_cleanup;
     }
-    if (d->active) end_pass(d, r->err_status, 1);
+    // Another session follows, so the status is not the one that the client gets
+    if (d->active) end_pass(d, knows_paths() ? 0 : r->err_status, 1);
+    d->paths = find_paths(r);
+    if (d->paths == NULL || keep_session(d) != NGX_OK) return NGX_HTTP_INTERNAL_SERVER_ERROR;
     begin_pass(d);
 
     if (ngx_cp_decider_is_final(d)) {

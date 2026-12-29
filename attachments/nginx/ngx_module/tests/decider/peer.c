@@ -13,6 +13,7 @@
 ///       more-descriptors  the same, and the second part has descriptors as well
 ///       old             knows only version 1
 ///       older           knows no room for a body, and answers only the greeting without one
+///       no-paths        knows it, but not the paths before a redirect, and answers only the greeting without them
 ///       later           has no policy in the first 3 s
 ///       one-descriptor  leaves out the second ring
 ///       chatty=MS       wakes the other side without a pause for so long after the greeting, and answers as well
@@ -23,8 +24,9 @@
 /// cleared at once. early=pass|block with at=N decides after N bytes; find=TEXT blocks if the text is anywhere in the
 /// body; room=N says after the head that there is room for so many bytes, and room-after=MS after that time that there is
 /// room for everything, which it otherwise says at once; tell=MS says again and again that the request waits;
-/// later=MS waits before the verdict at the end; rest=MS with at=N does not read for so long after N bytes, but
-/// shows that it is there; leave=N ends the connection after N bytes; sum=0 makes no checksum, for measurements.
+/// later=MS waits before the verdict at the end, and before the one of early; rest=MS with at=N does not read for so long
+/// after N bytes, but shows that it is there; leave=N ends the connection after N bytes; sum=0 makes no checksum, for
+/// measurements.
 ///
 /// Writes one line to stdout for each message, also for its own ones (kind 9001): milliseconds, number of the
 /// connection, session, kind in hexadecimal, fields as name=value. Lines about the connections go to stderr. On SOCKET2
@@ -55,10 +57,10 @@
 #define ALL_SEALS (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)
 #define NEVER INT64_MAX
 
-typedef enum { ANSWER, SILENT, STOP, CLOSE, SLOW_GREETING, TWO_PARTS, MORE_DESCRIPTORS, OLD, OLDER, LATER, ONE_DESCRIPTOR, CHATTY, MODES } Mode;
+typedef enum { ANSWER, SILENT, STOP, CLOSE, SLOW_GREETING, TWO_PARTS, MORE_DESCRIPTORS, OLD, OLDER, NO_PATHS, LATER, ONE_DESCRIPTOR, CHATTY, MODES } Mode;
 
 static const char *const mode_names[MODES] = {
-    "answer", "silent", "stop", "close", "slow-greeting", "two-parts", "more-descriptors", "old", "older", "later", "one-descriptor",
+    "answer", "silent", "stop", "close", "slow-greeting", "two-parts", "more-descriptors", "old", "older", "no-paths", "later", "one-descriptor",
     "chatty"
 };
 
@@ -290,9 +292,9 @@ option_is(const Session *session, const char *name, const char *expected)
 }
 
 static void
-print_start(const Connection *connection, uint32_t session, uint32_t kind)
+print_start(int64_t at, const Connection *connection, uint32_t session, uint32_t kind)
 {
-    printf("%lld %u %u %x", (long long)now(), connection->number, session, kind);
+    printf("%lld %u %u %x", (long long)at, connection->number, session, kind);
 }
 
 /// Writes a message to the module and wakes it. Returns 0 if there is no room.
@@ -340,6 +342,7 @@ send_verdict(const Session *session, int step, int verdict)
     char value[2048];
     char id[37];
     size_t length = make_verdict(out, session->number, step, verdict, 0);
+    int64_t at;
     int n;
     int i;
 
@@ -359,8 +362,10 @@ send_verdict(const Session *session, int step, int verdict)
     }
     snprintf(id, sizeof(id), "%08x-0000-4000-8000-%012x", session->connection->number, session->number);
     memcpy(out + 14, id, 36);
+    // The other side can go on before the line is written
+    at = now();
     if (!write_back(session->connection, out, length)) return 0;
-    print_start(session->connection, session->number, 0x9001);
+    print_start(at, session->connection, session->number, 0x9001);
     printf(" step=%d verdict=%d id=%s\n", step, verdict, id);
     return 1;
 }
@@ -371,10 +376,11 @@ send_room(Session *session, uint64_t room)
 {
     unsigned char out[DECIDER_MAX_VERDICT];
     size_t length = make_verdict(out, session->number, DECIDER_STEP_ROOM, DECIDER_CONTINUE, room);
+    int64_t at = now();
 
     if (!write_back(session->connection, out, length)) return;
     session->room = room;
-    print_start(session->connection, session->number, 0x9001);
+    print_start(at, session->connection, session->number, 0x9001);
     printf(" step=4 verdict=0 room=%llu\n", (unsigned long long)room);
 }
 
@@ -534,7 +540,7 @@ take_piece(Session *session, const unsigned char *bytes, size_t length)
     }
     if (option_number(session, "early", -1) != -1 && !session->is_early && session->body >= (uint64_t)at) {
         session->is_early = 1;
-        session->due[1] = now();
+        session->due[1] = now() + option_number(session, "later", 0);
         is_due = 1;
     }
     if (option_number(session, "rest", 0) > 0 && !session->has_rested && session->body >= (uint64_t)at) {
@@ -639,6 +645,7 @@ take_message(Connection *connection)
         "parsed_host", "parsed_uri", "tag"
     };
     Session *session = NULL;
+    size_t length;
     uint32_t kind;
     uint32_t session_number;
     uint32_t value;
@@ -647,7 +654,7 @@ take_message(Connection *connection)
     message_at = 0;
     kind = (uint32_t)number(2);
     session_number = (uint32_t)number(4);
-    print_start(connection, session_number, kind);
+    print_start(now(), connection, session_number, kind);
     if (kind == 0x8005) {
         session = new_session(connection, session_number);
     } else if (kind != 0x8006) {
@@ -659,9 +666,19 @@ take_message(Connection *connection)
 
     switch (kind) {
         case 0x8005: {
-            printf(" flags=%u", bits(3));
+            uint32_t flags = bits(7);
+
+            printf(" flags=%u", flags & 3);
             for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
                 if (i == 4 || i == 7) print_number(fields[i], 2); else print_field(fields[i]);
+            }
+            if (flags & 4) {
+                value = (uint32_t)number(1);
+                if (value == 0 || value > 16 || mode == NO_PATHS || mode == OLDER) fail("there are %u earlier paths", value);
+                for (i = 0; i < value; i++) {
+                    printf(" earlier=%u:", bits(3));
+                    print_text(&length);
+                }
             }
             break;
         }
@@ -804,9 +821,10 @@ answer_greeting(Connection *connection)
     struct cmsghdr *header;
 
     connection->answer_at = NEVER;
-    if (mode == OLD || (mode == OLDER && connection->room_kib != 0) || (mode == LATER && now() - began_at < 3000)) {
+    if (mode == OLD || (mode == OLDER && connection->room_kib != 0) ||
+        (mode == NO_PATHS && connection->room_kib != DECIDER_ROOM_KIB) || (mode == LATER && now() - began_at < 3000)) {
         if (mode == OLD) refused[4] = refused[6] = 1;
-        if (mode == OLDER) refused[6] = DECIDER_WRONG_NUMBER;
+        if (mode == OLDER || mode == NO_PATHS) refused[6] = DECIDER_WRONG_NUMBER;
         send(connection->fd, refused, sizeof(refused), MSG_NOSIGNAL);
         end_connection(connection, "the peer");
         return;
@@ -873,7 +891,9 @@ receive(Connection *connection)
     memcpy(ids, connection->greeting + 12, sizeof(ids));
     memcpy(&timeout, connection->greeting + 28, sizeof(timeout));
     connection->room_kib = connection->greeting[26] | (unsigned int)connection->greeting[27] << 8;
-    if (connection->room_kib != DECIDER_ROOM_KIB && mode != OLDER) fail("the greeting has no room for a body");
+    if (connection->room_kib != (DECIDER_ROOM_KIB | DECIDER_EARLIER_PATHS) && mode != OLDER && mode != NO_PATHS) {
+        fail("the greeting has no room for a body, or no paths");
+    }
     decider_hello(expected, (uint16_t)fields[0], (uint16_t)fields[1], ids[0], ids[1], ids[2], (uint16_t)connection->room_kib, timeout);
     if (memcmp(expected, connection->greeting, sizeof(expected)) != 0) fail("the greeting is not valid");
     fprintf(stderr, "connection %u began worker=%u workers=%u pid=%u timeout=%u\n",

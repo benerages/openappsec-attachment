@@ -26,6 +26,8 @@
 
 #define DECIDER_ROOM_KIB 4 // so much of a body goes to oas-agent before it says that there is more room
 
+#define DECIDER_EARLIER_PATHS 0x8000 // with the room in the greeting: a start has the paths that the request had before
+
 #define DECIDER_CONTINUE 0
 #define DECIDER_PASS 1
 #define DECIDER_BLOCK 2
@@ -108,7 +110,8 @@ decider_parse(const unsigned char *message, size_t length, uint32_t *session, De
 ///
 /// @brief Makes the 32 bytes that the module sends first, for OBSERVER_SEGMENTS segments to oas-agent and
 /// #DECIDER_SEGMENTS segments back.
-/// @param[in] room_kib #DECIDER_ROOM_KIB, or 0 if this side does not wait for #DECIDER_STEP_ROOM.
+/// @param[in] room_kib #DECIDER_ROOM_KIB, or 0 if this side does not wait for #DECIDER_STEP_ROOM. With
+/// #DECIDER_EARLIER_PATHS, a start can have the paths that the request had before.
 ///
 void
 decider_hello(
