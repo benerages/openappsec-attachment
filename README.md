@@ -29,6 +29,8 @@ waf_agent_down pass;                    # http, server, location: pass or block,
 
 Of the body of a request, the module sends 4 KiB at first, and then as much as the agent has room for. The rest stays where nginx has it. So many uploads at the same time wait for each other in nginx, and none of them needs a place in the memory of the agent before its turn. An older agent does not say how much room it has, and gets each body at once.
 
+A client that closes the connection, or only its sending side, ends its request while the request waits for the first verdict, as it does in nginx while a server works on the request. In a location with `proxy_ignore_client_abort on;`, or the same of FastCGI, uwsgi or SCGI, and in one with files, the request goes on.
+
 The body goes to the agent while it arrives. nginx passes it on as it is configured:
 
 - With `proxy_request_buffering on`, nginx collects the body as always, and connects to the server after the verdict.

@@ -392,6 +392,7 @@ copy_buffer(ngx_http_request_t *r, DeciderBody *body, ngx_buf_t *buf)
     return NGX_OK;
 }
 
+/// @brief How much waits for the server. Bytes in a frame can be missing here, at most those of one buffer.
 static uint64_t
 count_busy(const DeciderBody *body)
 {
@@ -405,12 +406,27 @@ count_busy(const DeciderBody *body)
     return bytes;
 }
 
+/// @brief Finds the position from which on nginx can still read the blocks. The filters for HTTP/2 move the begin of what is
+/// left in a buffer when they make a frame of it, and the frame waits for the connection then. A buffer is only empty
+/// when nginx has sent all of its frames, in their order. So the first one that is not empty counts from its start.
+static uint64_t
+begin_of_busy(const DeciderBody *body)
+{
+    const ngx_chain_t *link;
+    uint64_t bytes = 0;
+
+    for (link = body->busy; link != NULL; link = link->next) {
+        if (link->buf->tag == OWN_TAG) bytes += (uint64_t)(link->buf->end - link->buf->start);
+    }
+    return body->passed - bytes;
+}
+
 /// @brief Takes back the blocks that both the server and oas-agent have got.
 static void
 free_blocks(Decision *d)
 {
     DeciderBody *body = &d->body;
-    uint64_t gone = body->passed - count_busy(body);
+    uint64_t gone = begin_of_busy(body);
     BodyBlock *block;
 
     if (!ngx_cp_decider_is_final(d)) gone = ngx_min(gone, d->sent);
@@ -508,15 +524,15 @@ ngx_cp_decider_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         ngx_cp_decider_prepare_answer(r, d);
         return NGX_HTTP_FORBIDDEN;
     }
+    ngx_chain_update_chains(r->pool, &body->free, &body->busy, &out, OWN_TAG);
+    free_blocks(d);
     if (ngx_cp_decider_is_final(d) && !body->end_seen && body->unread == NULL &&
         (body->mode != BODY_FLOWS || body->passed == body->arrived)) {
-        // Nothing waits here, so from now on nginx does everything alone
+        // Nothing waits here, so from now on nginx does everything alone. The blocks go back when the server has them.
         return ngx_http_next_request_body_filter(r, in);
     }
     // nginx can still change its mind about collecting the body until something of it comes
     if (body->mode == BODY_NONE && in != NULL) body->mode = r->request_body_no_buffering ? BODY_FLOWS : BODY_STORED;
-    ngx_chain_update_chains(r->pool, &body->free, &body->busy, &out, OWN_TAG);
-    free_blocks(d);
     if (take_buffers(r, body, in) != NGX_OK) return NGX_HTTP_INTERNAL_SERVER_ERROR;
 
     if (ngx_cp_decider_is_final(d)) {

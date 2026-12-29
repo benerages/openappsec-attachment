@@ -36,6 +36,7 @@
 #define MAX_DESCRIPTORS 4
 #define ROOM_MSEC 2
 #define MAX_BODY_SEGMENTS 248 ///< Pieces of bodies fill only half of the ring, so heads and ends always find room.
+#define MAX_WAKES 16 ///< So many times it reads bytes that only wake it, before others have their turn.
 #define MAX_PIECES 8 ///< In one turn, so that others have theirs.
 #define COUNTERS_MSEC 5000
 #define FIRST_PAUSE_MSEC 100
@@ -88,6 +89,15 @@ static ngx_queue_t waiting; ///< Requests whose head is not written.
 static ngx_queue_t bodies; ///< Requests with something of the body that is not written. Each has its turn.
 static ngx_uint_t undecided; ///< Requests without a verdict.
 static uint32_t last_session;
+
+/// The modules with a directive that keeps a request when its client leaves. The settings of a location for the server
+/// behind are the first thing in what each of them has for the location.
+static const char *const upstream_modules[] = {
+    "ngx_http_proxy_module", "ngx_http_fastcgi_module", "ngx_http_uwsgi_module", "ngx_http_scgi_module"
+};
+#define UPSTREAM_MODULES (sizeof(upstream_modules) / sizeof(*upstream_modules))
+static ngx_uint_t upstream_places[UPSTREAM_MODULES]; ///< Where the settings of a location have those of these modules.
+static ngx_uint_t upstream_count; ///< An nginx can be without some of them.
 
 static uint64_t counters[COUNTERS];
 static uint64_t written_counters[COUNTERS]; ///< The counters as they were written to this connection.
@@ -502,17 +512,20 @@ is_nothing_now(void)
 }
 
 /// @brief Reads and drops the bytes that only wake this side.
-/// @returns 0 if the other side has closed the connection.
-static ngx_flag_t
+/// @returns NGX_OK if none is left, NGX_AGAIN if there can be more, NGX_ERROR if the other side has closed the connection.
+static ngx_int_t
 drop_bytes(void)
 {
     unsigned char bytes[512];
-    ssize_t received;
+    ngx_uint_t i;
 
-    do {
-        received = recv(peer.connection->fd, bytes, sizeof(bytes), MSG_DONTWAIT);
-    } while (received > 0 || (received < 0 && errno == EINTR));
-    return received < 0 && errno == EAGAIN;
+    for (i = 0; i < MAX_WAKES; i++) {
+        ssize_t received = recv(peer.connection->fd, bytes, sizeof(bytes), MSG_DONTWAIT);
+
+        if (received < 0 && errno == EAGAIN) return NGX_OK;
+        if (received == 0 || (received < 0 && errno != EINTR)) return NGX_ERROR;
+    }
+    return NGX_AGAIN;
 }
 
 /// @brief Writes the last messages of a worker that ends and that nobody waits for, and gives the connection back.
@@ -641,7 +654,7 @@ handle_agent(ngx_event_t *event)
 {
     ngx_connection_t *c = event->data;
     ngx_uint_t number = peer.number;
-    ngx_flag_t is_open;
+    ngx_int_t dropped;
     ngx_int_t result;
 
     // nginx has set this mark because the worker ends and the connection is idle
@@ -662,14 +675,14 @@ handle_agent(ngx_event_t *event)
         if (result == NGX_OK) begin_connection();
     }
     if (peer.state == PEER_READY) {
-        is_open = drop_bytes();
+        dropped = drop_bytes();
         result = read_verdicts();
         if (result == NGX_ERROR) return;
-        if (!is_open) {
+        if (dropped == NGX_ERROR) {
             end_connection("oas-agent has closed it");
             return;
         }
-        if (result == NGX_AGAIN) {
+        if (result == NGX_AGAIN || dropped == NGX_AGAIN) {
             ngx_post_event(c->read, &ngx_posted_next_events);
         }
     }
@@ -782,6 +795,20 @@ end_connection(const char *reason)
     plan_attempt();
 }
 
+static void
+find_upstream_modules(const ngx_cycle_t *cycle)
+{
+    ngx_uint_t i, j;
+
+    upstream_count = 0;
+    for (i = 0; i < cycle->modules_n; i++) {
+        for (j = 0; j < UPSTREAM_MODULES; j++) {
+            if (strcmp(cycle->modules[i]->name, upstream_modules[j]) != 0) continue;
+            upstream_places[upstream_count++] = cycle->modules[i]->ctx_index;
+        }
+    }
+}
+
 void
 ngx_cp_decider_init_worker(ngx_cycle_t *cycle)
 {
@@ -795,6 +822,7 @@ ngx_cp_decider_init_worker(ngx_cycle_t *cycle)
     memcpy(address.sun_path, conf->agent_socket.data, conf->agent_socket.len);
     step_msec = conf->agent_timeout;
     peer.room_kib = DECIDER_ROOM_KIB;
+    find_upstream_modules(cycle);
 
     no_connection.fd = (ngx_socket_t)-1;
     ngx_rbtree_init(&sessions, &no_session, ngx_rbtree_insert_value);
@@ -1033,6 +1061,23 @@ send_answer(ngx_http_request_t *r, Decision *d)
     ngx_http_finalize_request(r, NGX_HTTP_FORBIDDEN);
 }
 
+/// @brief Checks if nginx ends the request when its client closes the connection, or only its sending side, before the
+/// answer. It does so if the request goes to a server, unless the location says that it does not matter. A file is sent
+/// in any case, and a pass after the answer does not need the client.
+static ngx_flag_t
+needs_client(const ngx_http_request_t *r)
+{
+    ngx_uint_t i;
+
+    if (r->post_action || r->content_handler == NULL) return 0;
+    for (i = 0; i < upstream_count; i++) {
+        const ngx_http_upstream_conf_t *upstream = r->loc_conf[upstream_places[i]];
+
+        if (upstream->ignore_client_abort == 1) return 0;
+    }
+    return 1;
+}
+
 /// @brief Checks if a client of HTTP/3 has cancelled the request. ngx_http_test_reading does not see it.
 static ngx_flag_t
 is_cancelled(const ngx_http_request_t *r)
@@ -1051,7 +1096,7 @@ wait_for_head(ngx_http_request_t *r)
 {
     Decision *d = ngx_cp_decider_find(r);
 
-    if (!r->post_action && is_cancelled(r)) {
+    if (needs_client(r) && is_cancelled(r)) {
         ngx_http_finalize_request(r, NGX_HTTP_CLIENT_CLOSED_REQUEST);
         return;
     }
@@ -1104,8 +1149,8 @@ ngx_cp_decider_handler(ngx_http_request_t *r)
         return NGX_DONE;
     }
 
-    // A client that leaves is seen while the request waits. A pass after the answer does not need the client.
-    r->read_event_handler = r->post_action ? ngx_http_block_reading : ngx_http_test_reading;
+    // A client that leaves is seen while the request waits, as nginx sees it while a server works on the request
+    r->read_event_handler = needs_client(r) ? ngx_http_test_reading : ngx_http_block_reading;
     r->write_event_handler = wait_for_head;
     if (read->ready) {
         ngx_post_event(read, &ngx_posted_events);

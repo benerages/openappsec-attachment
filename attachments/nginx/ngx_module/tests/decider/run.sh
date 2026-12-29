@@ -1,7 +1,7 @@
 #!/bin/bash
 # Part of the fork benerages/openappsec-attachment. Licensed under the Apache License, Version 2.0.
 #
-# The nginx module with peer.c in place of oas-agent, and behind.c as the server behind. No C++ agent is needed.
+# The nginx module with peer.c in place of oas-agent, and behind.c or frames.c as the server behind. No C++ agent is needed.
 #   run.sh <nginx image> [case...]
 # Without names, all cases run. Each case has a new nginx and a new peer. PROTOCOLS in the environment chooses the
 # protocols of the cases that have more than one, "1 2 3" without it. NAME is the beginning of the names of the containers.
@@ -25,8 +25,9 @@ trap clean EXIT
 trap 'exit 1' INT TERM
 
 cc -std=c11 -Wall -Wextra -Werror -O2 -static "$here/peer.c" "$here/../../ngx_cp_decider_ring.c" \
-  "$here/../../ngx_cp_observer_ring.c" -o "$dir/peer"
+  "$here/../../ngx_cp_observer_ring.c" -o "$dir/peer" -pthread
 cc -std=c11 -Wall -Wextra -Werror -O2 -static "$here/behind.c" -o "$dir/behind" -pthread
+cc -std=c11 -Wall -Wextra -Werror -O2 -static "$here/frames.c" -o "$dir/frames" -pthread
 # It works in nginx with any libc, so it is linked with none
 cc -std=c11 -Wall -Wextra -Werror -O2 -ffreestanding -fno-stack-protector -fPIC -shared -nostdlib \
   "$here/late.c" -o "$dir/late.so"
@@ -39,7 +40,7 @@ chmod -R a+rX "$dir"
 docker network create --label "$label" "$label" >/dev/null
 
 cat > "$dir/driver.py" <<'EOF2'
-import collections, concurrent.futures, itertools, os, re, shlex, socket, subprocess, sys, threading, time, zlib
+import array, collections, concurrent.futures, itertools, os, re, shlex, socket, subprocess, sys, threading, time, zlib
 
 DIR, LABEL, NGINX_IMAGE = sys.argv[1:4]
 WANTED = sys.argv[4:]
@@ -649,6 +650,8 @@ def a_request_without_a_body_takes_either_step():
         check(got == status, peer, "gives", got)
         session, = setup.peer.finished(f"/step/{i}/")
         check(done(session) == (ENDED, verdict, status), peer, "gives", session)
+        if status == 200:
+            until(10, "the server has the request", lambda: behind_saw(f"/step/{i}/"))
         check(behind_saw(f"/step/{i}/") == (status == 200), "the server behind")
     setup.finish_with(passed=3, blocked=3)
 
@@ -966,6 +969,27 @@ def a_client_that_leaves_frees_everything():
     check(setup.peer.ended() == 0, "the connection has ended")
     setup.finish_with(blocked=1, aborted=2 * len(PROTOCOLS), passed=2 * ("3" in PROTOCOLS))
 
+def a_client_can_close_its_sending_side():
+    # nginx sends a file in any case. To a POST for a file it says 405.
+    kinds = {"ignore": (BEHIND + " proxy_ignore_client_abort on;", 200), "file": ("alias /etc/nginx/nginx.conf;", 405)}
+    engines = {"with": RUST, "without": "cp-nano-nginx-attachment off;"}
+    setup = Setup(configuration(more="".join(f"location /{engine}/{kind} {{ {first} {content} }}\n"
+                                             for engine, first in engines.items() for kind, (content, _) in kinds.items())))
+    count = 0
+    for engine in engines:
+        for kind, (_, status) in kinds.items():
+            for size in 0, 100, 100000:
+                for peer in "head=go", "head=go; wait=200":
+                    with setup.nginx.connect(10) as s:
+                        head = [f"{'POST' if size else 'GET'} /{engine}/{kind} HTTP/1.1", "Host: a.example.com", f"X-Peer: {peer}",
+                                f"Content-Length: {size}", "", ""]
+                        s.sendall("\r\n".join(head).encode() + bytes(size))
+                        s.shutdown(socket.SHUT_WR)
+                        got = read_answer(s)[0]
+                    check(got == (status if size else 200), engine, kind, size, peer, "gives", got)
+                    count += engine == "with"
+    setup.finish_with(passed=count)
+
 def an_answer_that_is_not_valid_ends_the_connection():
     names = ("short", "kind", "twice", "cleared-first", "cleared-too-much", "position", "room-back", "cleared-back")
     setup = Setup(configuration(location=RUST + "waf_agent_down block;"))
@@ -995,6 +1019,15 @@ def many_verdicts_at_once():
         (f"/many/{i}/", f"head=block; gather={count}; status={400 + i % 100}") for i in range(count)], threads=count)
     check([answer[0] for answer in answers] == [400 + i % 100 for i in range(count)], "a verdict is missing or at the wrong place")
     setup.finish_with(blocked=count)
+
+def a_chatty_agent_leaves_time_for_others():
+    setup = Setup(mode="chatty=6000")
+    for i in range(20):
+        for path, peer, status in (("/ready", None, 200), (f"/chatty/{i}", "head=block", 403)):
+            check(setup.nginx.request(path, peer)[0] == status, path, "has another status")
+    check("the pause begins" not in setup.peer.read(), "the requests had to wait")
+    until(10, "it is silent", lambda: setup.peer.read().count("the pause begins") == 3)
+    setup.finish_with(blocked=20)
 
 def an_old_agent_is_logged_once():
     setup = Setup(mode="old")
@@ -1570,6 +1603,60 @@ def memory_goes_back_during_an_upload():
     check(behind_got("/held") == [(body.length, 1, body.crc())], "the server got", behind_got("/held"))
     setup.finish_with(passed=2)
 
+def memory_goes_back_after_an_early_pass():
+    setup = Setup(bodies(timeout="20s"))
+    check(setup.nginx.upload("1", "/off/warm", GO, Body(size=1000000))[0] == 200, "the first one")
+    before = memory_of(setup.nginx)
+    # The verdict comes when so much is held here, and the client goes on slowly
+    body = Body(size=10 << 20, end=b"a" * 100000)
+    with setup.nginx.connect(60) as s:
+        begin_upload(s, "/off/steps/early", GO + f"clear=1000; early=pass; at={body.size}", body.length, b"".join(body.middle()))
+        until(20, "the server has what was held", lambda: body.size in parts_at_server("/steps/early"))
+        most = memory_of(setup.nginx, "VmHWM") - before
+        check(most > 8 * 1024, "nginx has held only", most, "KiB")
+        until(10, "the memory is free again", lambda: memory_of(setup.nginx) - before < 6 * 1024)
+        s.sendall(body.end)
+        check(read_answer(s)[0] == 200, "the status")
+    check(behind_got("/steps/early") == [(body.length, 1, body.crc())], "the server got", behind_got("/steps/early"))
+    setup.finish_with(passed=2)
+
+class Words(Body):
+    """A body whose words of 8 bytes say which request they belong to and where they are, for frames.c"""
+    def __init__(self, number, size):
+        super().__init__(size=size)
+        words = array.array("Q", range(number << 48, (number << 48) + size // 8))
+        words.byteswap()
+        self.content = words.tobytes()
+
+    def middle(self):
+        yield self.content
+
+def a_block_stays_until_it_is_sent():
+    # nginx has a small buffer for the connection to the server, so frames of its own wait for it
+    where = {"grpc": "grpc_pass grpc://frames:8080;",
+             "proxy": "proxy_http_version 2; proxy_request_buffering off; proxy_pass http://frames:8080;"}
+    server = Container("frames", NGINX_IMAGE, "-v", f"{DIR}/frames:/frames:ro", "--network-alias", "frames",
+                       "--entrypoint", "/frames", command=["8080"], memory="64m")
+    try:
+        until(30, "the server starts", lambda: "ready" in server.read())
+        setup = Setup(configuration(more="".join(f"location /{name} {{ {RUST} {how} }}\n" for name, how in where.items())),
+                      options=["--sysctl", "net.ipv4.tcp_wmem=4096 16384 16384"])
+        size, numbers = 4 << 20, itertools.count(1)
+        for name in where:
+            mine = [next(numbers) for _ in range(6)]
+            answers = together(setup.nginx.upload, [("1", f"/{name}/{number}", GO, Words(number, size)) for number in mine])
+            check([a[0] for a in answers] == [200] * len(mine), name, "answers", [a[0] for a in answers])
+
+            def ends():
+                got = dict(re.findall(r"^end (\d+) (.*)$", server.read("out"), re.M))
+                return [got[str(number)] for number in mine] if all(str(number) in got for number in mine) else None
+
+            got = until(20, "the server has all bodies", ends)
+            check(got == [f"bytes={size} wrong=0 foreign=0"] * len(mine), name, "gives", got)
+        setup.finish_with(passed=12)
+    finally:
+        server.remove()
+
 def the_agent_goes_in_the_middle_of_a_body():
     for down, status in ("pass", 200), ("block", 503):
         setup = Setup(bodies(location=RUST, http=f"waf_agent_down {down};"))
@@ -1664,7 +1751,9 @@ CASES = [
     an_answer_is_not_stored, a_further_pass_is_a_session, a_pass_after_the_answer_ends, new_requests_wait_for_the_greeting,
     a_reload_keeps_the_waiting_requests, a_reload_keeps_the_bodies_that_wait_for_room,
     an_old_worker_gives_its_place_back, the_end_of_a_worker_waits_for_the_registration_thread, a_client_that_leaves_frees_everything,
-    an_answer_that_is_not_valid_ends_the_connection, many_verdicts_at_once, an_old_agent_is_logged_once, an_older_agent_gets_the_whole_body,
+    a_client_can_close_its_sending_side,
+    an_answer_that_is_not_valid_ends_the_connection, many_verdicts_at_once, a_chatty_agent_leaves_time_for_others,
+    an_old_agent_is_logged_once, an_older_agent_gets_the_whole_body,
     rust_sites_need_no_cpp_agent, without_the_engine_nothing_is_opened, the_numbers_add_up,
     a_body_waits_for_its_verdict, a_body_waits_for_room, the_end_of_a_stream_can_come_on_its_own, a_field_after_a_file_is_examined,
     only_cleared_bytes_go_on, a_blocked_body_ends_the_connection_to_the_server,
@@ -1675,7 +1764,7 @@ CASES = [
     a_slow_agent_does_not_meet_the_time_of_the_client, a_client_that_stops_meets_its_time,
     an_answered_connection_ends_in_time, the_ring_is_full_for_a_while,
     a_slow_server_does_not_fill_the_memory, many_uploads_do_not_fill_the_memory, memory_goes_back_during_an_upload,
-    the_agent_goes_in_the_middle_of_a_body, uploads_arrive_unchanged,
+    memory_goes_back_after_an_early_pass, a_block_stays_until_it_is_sent, the_agent_goes_in_the_middle_of_a_body, uploads_arrive_unchanged,
 ]
 # These need much memory or much time, so they only run by their names
 ON_REQUEST = [large_uploads_arrive_unchanged, measure_uploads]

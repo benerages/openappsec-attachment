@@ -15,6 +15,7 @@
 ///       older           knows no room for a body, and answers only the greeting without one
 ///       later           has no policy in the first 3 s
 ///       one-descriptor  leaves out the second ring
+///       chatty=MS       wakes the other side without a pause for so long after the greeting, and answers as well
 /// X-Peer: head=go|pass|block|none; end=pass|block|none; wait=MS; status=N; form=N; flags=N; retry=N; title=, text= and
 /// location= with %XX for any byte; gather=N keeps the verdict until N requests wait; bad=NAME sends something that is
 /// not allowed, see send_bad. Without it, or without a name in it: head=pass, end=pass, status=403.
@@ -32,6 +33,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,10 +55,11 @@
 #define ALL_SEALS (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)
 #define NEVER INT64_MAX
 
-typedef enum { ANSWER, SILENT, STOP, CLOSE, SLOW_GREETING, TWO_PARTS, MORE_DESCRIPTORS, OLD, OLDER, LATER, ONE_DESCRIPTOR, MODES } Mode;
+typedef enum { ANSWER, SILENT, STOP, CLOSE, SLOW_GREETING, TWO_PARTS, MORE_DESCRIPTORS, OLD, OLDER, LATER, ONE_DESCRIPTOR, CHATTY, MODES } Mode;
 
 static const char *const mode_names[MODES] = {
-    "answer", "silent", "stop", "close", "slow-greeting", "two-parts", "more-descriptors", "old", "older", "later", "one-descriptor"
+    "answer", "silent", "stop", "close", "slow-greeting", "two-parts", "more-descriptors", "old", "older", "later", "one-descriptor",
+    "chatty"
 };
 
 typedef struct {
@@ -774,6 +777,19 @@ make_ring(uint32_t bytes, uint16_t segments, void **mapped)
     return memory;
 }
 
+/// Sends bytes that only wake the other side, faster than it reads them.
+static void *
+chat(void *argument)
+{
+    static const char bytes[65536];
+    int fd = (int)(intptr_t)argument;
+    int64_t end = now() + mode_value;
+
+    while (now() < end && send(fd, bytes, sizeof(bytes), MSG_NOSIGNAL) > 0) continue;
+    fprintf(stderr, "the pause begins\n");
+    return NULL;
+}
+
 static void
 answer_greeting(Connection *connection)
 {
@@ -823,6 +839,11 @@ answer_greeting(Connection *connection)
     close(descriptors[0]);
     close(descriptors[1]);
     if (mode == STOP) connection->read_from = now() + mode_value;
+    for (count = 0; mode == CHATTY && count < 3; count++) {
+        pthread_t thread;
+
+        if (pthread_create(&thread, NULL, chat, (void *)(intptr_t)connection->fd) != 0) fail("there is no thread");
+    }
 }
 
 /// Takes the greeting, or what comes to wake this side. Returns 0 if the connection has ended.
