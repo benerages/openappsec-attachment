@@ -2,8 +2,8 @@
 # Start an agent and an nginx with the module together and wait until an attack is blocked on both rules,
 # while a harmless request still gets through.
 #   smoke-test.sh <agent image> <nginx image> [http3]
-# With http3, the agent must also learn the host name of an HTTP/3 request. This needs the nginx module of
-# benerages/openappsec-attachment; the one of upstream does not pass it on.
+# With http3, the agent must also learn the host name of an HTTP/3 request, and a wrong address must get its page. This
+# needs the nginx module of benerages/openappsec-attachment; the one of upstream does not pass the name on.
 set -eu
 agent_image=$1
 nginx_image=$2
@@ -63,6 +63,7 @@ events {}
 http {
   server {
     listen 80;
+    error_page 400 /page;
     location / { proxy_pass http://127.0.0.1:81; }
   }
   server {
@@ -125,8 +126,8 @@ detected=$(status detect.example.com "$attack")
 docker exec "$name-nginx" sh -c 'nginx -t 0>/tmp/stdin 2>/dev/null && [ ! -s /tmp/stdin ]' ||
   { echo "nginx -t fails or writes to its input"; exit 1; }
 if [ -n "$http3" ]; then
-  answer=$(docker run --rm --network "container:$name-nginx" --entrypoint curl \
-    alpine/curl-http3@sha256:b0cb55696adcaf5714958926a28ce78a5fa72f6a4aa8df2ec5b72f1cde8038e3 \
+  curl_image=alpine/curl-http3@sha256:b0cb55696adcaf5714958926a28ce78a5fa72f6a4aa8df2ec5b72f1cde8038e3
+  answer=$(docker run --rm --network "container:$name-nginx" --entrypoint curl "$curl_image" \
     -sk -m 10 --http3-only --resolve h3.example.com:443:127.0.0.1 -o /dev/null -w '%{http_version} %{http_code}' \
     "https://h3.example.com$attack") || true
   [ "$answer" = "3 403" ] || { echo "an attack over HTTP/3 gets: $answer"; exit 1; }
@@ -137,6 +138,10 @@ if [ -n "$http3" ]; then
       docker logs "$name-agent" 2>&1 | grep -o '"httpHostName": *"[^"]*"' | sort | uniq -c; exit 1; }
     sleep 1
   done
+  answer=$(docker run --rm --network "container:$name-nginx" --entrypoint curl "$curl_image" \
+    -sk -m 10 --http3-only --path-as-is --resolve h3.example.com:443:127.0.0.1 -w ' %{http_version} %{http_code}' \
+    "https://h3.example.com/%zz") || true
+  [ "$answer" = "ok 3 400" ] || { echo "a wrong address over HTTP/3 gets: $answer"; exit 1; }
 fi
 docker exec "$name-agent" open-appsec-ctl --status | grep -E "^(Version|AI model|Policy load)"
 echo "attacks are blocked, harmless requests get through"
