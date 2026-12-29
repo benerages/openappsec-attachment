@@ -286,9 +286,9 @@ ngx_cp_decider_body_begin(Decision *d)
 ngx_flag_t
 ngx_cp_decider_body_is_full(const Decision *d)
 {
-    if (d->state != STATE_BODY || d->body.unread == NULL || d->body.arrived - d->cleared < MAX_UNCLEARED) return 0;
-    // Without room it is not the turn of oas-agent to say something about these bytes
-    return d->sent < d->room;
+    if (d->state != STATE_BODY) return 0;
+    if (d->sent < d->body.arrived && d->sent >= d->room) return 1;
+    return d->body.unread != NULL && d->body.arrived - d->cleared >= MAX_UNCLEARED;
 }
 
 ngx_flag_t
@@ -490,7 +490,6 @@ let_flow(ngx_http_request_t *r, Decision *d, ngx_chain_t **out)
         ngx_free_chain(r->pool, link);
     }
     ngx_cp_decider_queue_body(d);
-    if (ngx_cp_decider_body_is_full(d) && !d->timer.timer_set) ngx_cp_decider_start_timer(d);
     return give_blocks(r, body, ngx_max(allowed_bytes(d), body->passed), &last);
 }
 
@@ -541,6 +540,7 @@ ngx_cp_decider_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     if (result != NGX_OK || ngx_cp_decider_is_final(d)) return result;
 
     ngx_cp_decider_queue_body(d);
+    if (ngx_cp_decider_body_is_full(d) && !d->timer.timer_set) ngx_cp_decider_start_timer(d);
     if (body->end_seen || body->unread != NULL) {
         // nginx begins the time of the client after this, but it is oas-agent or the server that has to do something
         ngx_post_event(&d->still, &ngx_posted_events);

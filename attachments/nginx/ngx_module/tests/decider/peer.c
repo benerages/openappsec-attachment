@@ -237,6 +237,7 @@ new_session(Connection *connection, uint32_t session)
     sessions[i].number = session;
     sessions[i].due[0] = sessions[i].due[1] = sessions[i].clear_at = NEVER;
     sessions[i].room_at = sessions[i].tell_at = NEVER;
+    sessions[i].room = DECIDER_ROOM_KIB * 1024;
     sessions[i].crc = 0xFFFFFFFFu;
     return &sessions[i];
 }

@@ -198,7 +198,7 @@ take_verdict(uint32_t session, const DeciderVerdict *verdict)
     if (verdict->step == DECIDER_STEP_ROOM) {
         if (!d->went_on || verdict->cleared < d->room) return 0;
         d->room = verdict->cleared;
-        // It also comes while the request waits for a place, so that its time does not run
+        // It also comes while the request waits for a place, so that its time begins again
         if (d->timer.timer_set) ngx_cp_decider_start_timer(d);
         ngx_cp_decider_queue_body(d);
         return 1;

@@ -903,6 +903,20 @@ def a_reload_keeps_the_waiting_requests():
     check(len(set(setup.peer.began().values())) == 2, "there are more than two workers")
     setup.finish_with(passed=10, blocked=21)
 
+def a_reload_keeps_the_bodies_that_wait_for_room():
+    setup = Setup(bodies())
+    nginx, body = setup.nginx, Body(size=1 << 20)
+    asked = [("1", f"/{mode}/before/{mode}/{i}", GO + "room=20000; room-after=2500; tell=300", body) for mode in ("on", "off") for i in range(5)]
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        before = pool.submit(together, nginx.upload, asked)
+        until(10, "all of them wait", lambda: len(setup.peer.sessions("/before/")) == 10)
+        time.sleep(0.5)
+        nginx.signal("HUP")
+        before = before.result()
+    check([answer[0] for answer in before] == [200] * 10, "the statuses are", [answer[0] for answer in before])
+    until(10, "the old worker ends", lambda: len(nginx.workers()) == 1)
+    setup.finish_with(passed=10)
+
 def an_old_worker_gives_its_place_back():
     setup = Setup(configuration(more=f"""location /upgrade/ {{ {RUST} {BEHIND} proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection upgrade; }}"""))
@@ -1090,14 +1104,14 @@ def a_body_waits_for_room():
     body = Body(size=1 << 20)
     asked = []
     for mode in "on", "off":
-        # Longer than the time of a step, because oas-agent has nothing to do for it
-        asked += [("1", f"/{mode}/room/{mode}/{i}", GO + f"room={first}; room-after=2500", body)
+        # Longer than the time of a step, because the peer says again and again that they wait
+        asked += [("1", f"/{mode}/room/{mode}/{i}", GO + f"room={first}; room-after=2500; tell=300", body)
                   for i, first in enumerate((0, 20000, 100000))]
         # The whole body is there, and the peer says that its request waits
         asked.append(("1", f"/{mode}/end/{mode}", GO + "later=2500; tell=300", body))
         asked.append(("1", f"/{mode}/late/{mode}", GO + "later=2500", body))
     if "2" in PROTOCOLS:
-        asked.append(("2", "/off/room/off/3", GO + "room=20000; room-after=2500", body))
+        asked.append(("2", "/off/room/off/3", GO + "room=20000; room-after=2500; tell=300", body))
     before = time.monotonic()
     answers = together(nginx.upload, asked)
     check(time.monotonic() - before > 2.4, "they did not wait")
@@ -1648,7 +1662,7 @@ CASES = [
     a_request_without_a_body_takes_either_step, the_agent_is_not_there, a_silent_agent_costs_the_time_once,
     other_requests_go_on, too_long_is_refused, satisfy_any_does_not_skip_the_check, error_page_does_not_replace_the_answer,
     an_answer_is_not_stored, a_further_pass_is_a_session, a_pass_after_the_answer_ends, new_requests_wait_for_the_greeting,
-    a_reload_keeps_the_waiting_requests,
+    a_reload_keeps_the_waiting_requests, a_reload_keeps_the_bodies_that_wait_for_room,
     an_old_worker_gives_its_place_back, the_end_of_a_worker_waits_for_the_registration_thread, a_client_that_leaves_frees_everything,
     an_answer_that_is_not_valid_ends_the_connection, many_verdicts_at_once, an_old_agent_is_logged_once, an_older_agent_gets_the_whole_body,
     rust_sites_need_no_cpp_agent, without_the_engine_nothing_is_opened, the_numbers_add_up,

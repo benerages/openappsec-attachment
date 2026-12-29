@@ -173,7 +173,9 @@ void
 ngx_cp_decider_body_free(Decision *d);
 
 ///
-/// @brief Checks if nginx has stopped reading because oas-agent clears nothing.
+/// @brief Checks if it is the turn of oas-agent: it has no room for bytes that are there, or nginx has stopped reading
+/// because it clears nothing. It says again and again that a request waits for room, so the time of a step runs. This
+/// timer also keeps a worker that has to end until its requests are done.
 ///
 ngx_flag_t
 ngx_cp_decider_body_is_full(const Decision *d);
