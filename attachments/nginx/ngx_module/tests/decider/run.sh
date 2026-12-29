@@ -969,6 +969,27 @@ def a_client_that_leaves_frees_everything():
     check(setup.peer.ended() == 0, "the connection has ended")
     setup.finish_with(blocked=1, aborted=2 * len(PROTOCOLS), passed=2 * ("3" in PROTOCOLS))
 
+def a_client_can_close_its_sending_side():
+    # nginx sends a file in any case. To a POST for a file it says 405.
+    kinds = {"ignore": (BEHIND + " proxy_ignore_client_abort on;", 200), "file": ("alias /etc/nginx/nginx.conf;", 405)}
+    engines = {"with": RUST, "without": "cp-nano-nginx-attachment off;"}
+    setup = Setup(configuration(more="".join(f"location /{engine}/{kind} {{ {first} {content} }}\n"
+                                             for engine, first in engines.items() for kind, (content, _) in kinds.items())))
+    count = 0
+    for engine in engines:
+        for kind, (_, status) in kinds.items():
+            for size in 0, 100, 100000:
+                for peer in "head=go", "head=go; wait=200":
+                    with setup.nginx.connect(10) as s:
+                        head = [f"{'POST' if size else 'GET'} /{engine}/{kind} HTTP/1.1", "Host: a.example.com", f"X-Peer: {peer}",
+                                f"Content-Length: {size}", "", ""]
+                        s.sendall("\r\n".join(head).encode() + bytes(size))
+                        s.shutdown(socket.SHUT_WR)
+                        got = read_answer(s)[0]
+                    check(got == (status if size else 200), engine, kind, size, peer, "gives", got)
+                    count += engine == "with"
+    setup.finish_with(passed=count)
+
 def an_answer_that_is_not_valid_ends_the_connection():
     names = ("short", "kind", "twice", "cleared-first", "cleared-too-much", "position", "room-back", "cleared-back")
     setup = Setup(configuration(location=RUST + "waf_agent_down block;"))
@@ -1704,6 +1725,7 @@ CASES = [
     an_answer_is_not_stored, a_further_pass_is_a_session, a_pass_after_the_answer_ends, new_requests_wait_for_the_greeting,
     a_reload_keeps_the_waiting_requests, a_reload_keeps_the_bodies_that_wait_for_room,
     an_old_worker_gives_its_place_back, the_end_of_a_worker_waits_for_the_registration_thread, a_client_that_leaves_frees_everything,
+    a_client_can_close_its_sending_side,
     an_answer_that_is_not_valid_ends_the_connection, many_verdicts_at_once,
     an_old_agent_is_logged_once, an_older_agent_gets_the_whole_body,
     rust_sites_need_no_cpp_agent, without_the_engine_nothing_is_opened, the_numbers_add_up,
