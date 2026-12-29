@@ -13,6 +13,7 @@
 ///       more-descriptors  the same, and the second part has descriptors as well
 ///       old             knows only version 1
 ///       older           knows no room for a body, and answers only the greeting without one
+///       no-paths        knows it, but not the paths before a redirect, and answers only the greeting without them
 ///       later           has no policy in the first 3 s
 ///       one-descriptor  leaves out the second ring
 ///       chatty=MS       wakes the other side without a pause for so long after the greeting, and answers as well
@@ -56,10 +57,10 @@
 #define ALL_SEALS (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)
 #define NEVER INT64_MAX
 
-typedef enum { ANSWER, SILENT, STOP, CLOSE, SLOW_GREETING, TWO_PARTS, MORE_DESCRIPTORS, OLD, OLDER, LATER, ONE_DESCRIPTOR, CHATTY, MODES } Mode;
+typedef enum { ANSWER, SILENT, STOP, CLOSE, SLOW_GREETING, TWO_PARTS, MORE_DESCRIPTORS, OLD, OLDER, NO_PATHS, LATER, ONE_DESCRIPTOR, CHATTY, MODES } Mode;
 
 static const char *const mode_names[MODES] = {
-    "answer", "silent", "stop", "close", "slow-greeting", "two-parts", "more-descriptors", "old", "older", "later", "one-descriptor",
+    "answer", "silent", "stop", "close", "slow-greeting", "two-parts", "more-descriptors", "old", "older", "no-paths", "later", "one-descriptor",
     "chatty"
 };
 
@@ -640,6 +641,7 @@ take_message(Connection *connection)
         "parsed_host", "parsed_uri", "tag"
     };
     Session *session = NULL;
+    size_t length;
     uint32_t kind;
     uint32_t session_number;
     uint32_t value;
@@ -660,9 +662,19 @@ take_message(Connection *connection)
 
     switch (kind) {
         case 0x8005: {
-            printf(" flags=%u", bits(3));
+            uint32_t flags = bits(7);
+
+            printf(" flags=%u", flags & 3);
             for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
                 if (i == 4 || i == 7) print_number(fields[i], 2); else print_field(fields[i]);
+            }
+            if (flags & 4) {
+                value = (uint32_t)number(1);
+                if (value == 0 || value > 16 || mode == NO_PATHS || mode == OLDER) fail("there are %u earlier paths", value);
+                for (i = 0; i < value; i++) {
+                    printf(" earlier=%u:", bits(3));
+                    print_text(&length);
+                }
             }
             break;
         }
@@ -805,9 +817,10 @@ answer_greeting(Connection *connection)
     struct cmsghdr *header;
 
     connection->answer_at = NEVER;
-    if (mode == OLD || (mode == OLDER && connection->room_kib != 0) || (mode == LATER && now() - began_at < 3000)) {
+    if (mode == OLD || (mode == OLDER && connection->room_kib != 0) ||
+        (mode == NO_PATHS && connection->room_kib != DECIDER_ROOM_KIB) || (mode == LATER && now() - began_at < 3000)) {
         if (mode == OLD) refused[4] = refused[6] = 1;
-        if (mode == OLDER) refused[6] = DECIDER_WRONG_NUMBER;
+        if (mode == OLDER || mode == NO_PATHS) refused[6] = DECIDER_WRONG_NUMBER;
         send(connection->fd, refused, sizeof(refused), MSG_NOSIGNAL);
         end_connection(connection, "the peer");
         return;
@@ -874,7 +887,9 @@ receive(Connection *connection)
     memcpy(ids, connection->greeting + 12, sizeof(ids));
     memcpy(&timeout, connection->greeting + 28, sizeof(timeout));
     connection->room_kib = connection->greeting[26] | (unsigned int)connection->greeting[27] << 8;
-    if (connection->room_kib != DECIDER_ROOM_KIB && mode != OLDER) fail("the greeting has no room for a body");
+    if (connection->room_kib != (DECIDER_ROOM_KIB | DECIDER_EARLIER_PATHS) && mode != OLDER && mode != NO_PATHS) {
+        fail("the greeting has no room for a body, or no paths");
+    }
     decider_hello(expected, (uint16_t)fields[0], (uint16_t)fields[1], ids[0], ids[1], ids[2], (uint16_t)connection->room_kib, timeout);
     if (memcmp(expected, connection->greeting, sizeof(expected)) != 0) fail("the greeting is not valid");
     fprintf(stderr, "connection %u began worker=%u workers=%u pid=%u timeout=%u\n",

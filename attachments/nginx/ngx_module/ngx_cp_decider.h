@@ -22,9 +22,9 @@ void ngx_cp_decider_init_worker(ngx_cycle_t *cycle);
 void ngx_cp_decider_fini_worker(void);
 
 ///
-/// @brief A handler of the rewrite phase, before the one of nginx for "rewrite". It keeps the path that led to the
-/// location, because the policy of this path holds: the new one after an internal redirect and after "rewrite ... last",
-/// and not the one that "rewrite ... break" makes for the server behind.
+/// @brief A handler of both rewrite phases, before the one of nginx for "rewrite". It keeps the path that the client has
+/// sent, and the one that led to the location: the new one after an internal redirect and after "rewrite ... last", and
+/// not the one that "rewrite ... break" makes for the server behind.
 /// @param[in] r NGINX request, also a subrequest.
 /// @returns ngx_int_t
 ///         - #NGX_DECLINED the request goes on.

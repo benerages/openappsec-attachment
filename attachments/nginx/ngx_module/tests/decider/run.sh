@@ -40,7 +40,8 @@ chmod -R a+rX "$dir"
 docker network create --label "$label" "$label" >/dev/null
 
 cat > "$dir/driver.py" <<'EOF2'
-import array, collections, concurrent.futures, itertools, os, re, shlex, socket, subprocess, sys, threading, time, zlib
+import array, collections, concurrent.futures, itertools, os, re, shlex, socket, subprocess, sys, threading, time
+import urllib.parse, zlib
 
 DIR, LABEL, NGINX_IMAGE = sys.argv[1:4]
 WANTED = sys.argv[4:]
@@ -122,7 +123,7 @@ class Container:
 
 # ---------------------------------------------------------------- peer
 
-Message = collections.namedtuple("Message", "at connection session kind fields headers")
+Message = collections.namedtuple("Message", "at connection session kind fields headers earlier")
 
 class Peer(Container):
     def __init__(self, folder, mode="answer", name="socket", other=None):
@@ -140,7 +141,8 @@ class Peer(Container):
                 continue
             pairs = [part.split("=", 1) for part in rest]
             headers = [v.split(":", 1) for k, v in pairs if k == "header"]
-            result.append(Message(int(at), int(connection), int(session), kind, dict(pairs), headers))
+            earlier = [urllib.parse.unquote(v) for k, v in pairs if k == "earlier"]
+            result.append(Message(int(at), int(connection), int(session), kind, dict(pairs), headers, earlier))
         return result
 
     def sessions(self, text):
@@ -1081,8 +1083,8 @@ def an_older_agent_gets_the_whole_body():
     check([a[0] for a in answers] == [200] * 8, "the statuses are", [a[0] for a in answers])
     for session in setup.peer.finished("/older/", 8):
         check(body_of(session) == (body.length, body.crc()), "at the peer", body_of(session))
-    # Each worker has asked once with the new greeting, and at once with the older one
-    check(len(setup.peer.began()) == 2, "the greetings are", len(setup.peer.began()))
+    # Each worker has asked with the new greeting, and at once with the two older ones
+    check(len(setup.peer.began()) == 3, "the greetings are", len(setup.peer.began()))
     setup.finish_with(passed=8)
 
 def rust_sites_need_no_cpp_agent():
@@ -1504,9 +1506,9 @@ def a_later_part_of_an_earlier_body_does_not_go_on():
     if "3" not in PROTOCOLS:
         setup.finish() # nginx waits long for a client of HTTP/3 that has left
 
-def the_path_is_the_one_that_led_to_the_location():
+def redirects():
     nowhere = "proxy_pass http://127.0.0.1:1;"
-    setup = Setup(configuration(server="rewrite ^/server/(.*) /new/$1; rewrite ^/server-break/(.*) /new/$1 break;", more=f"""
+    return configuration(server="rewrite ^/server/(.*) /new/$1; rewrite ^/server-break/(.*) /new/$1 break;", more=f"""
         location /new/ {{ {RUST} {BEHIND} }}
         location /break/ {{ {RUST} rewrite ^ /inside break; {BEHIND} }}
         location /last/ {{ {RUST} rewrite ^/last/(.*) /new/$1 last; }}
@@ -1525,7 +1527,12 @@ def the_path_is_the_one_that_led_to_the_location():
         location /off/ {{ {OFF} try_files /none /new$uri; }}
         location /off/named/ {{ {OFF} try_files /none @named; }}
         location /off/last/ {{ {OFF} rewrite ^ /new/last last; }}
-        location /leaves/ {{ {RUST} try_files /none /ready; }}"""))
+        location /refused/ {{ {RUST} proxy_pass http://127.0.0.1/login/; proxy_intercept_errors on; error_page 401 /new/login; }}
+        location /login/ {{ {OFF} return 401; }}
+        location /leaves/ {{ {RUST} try_files /none /ready; }}""")
+
+def the_path_is_the_one_that_led_to_the_location():
+    setup = Setup(redirects())
     # What the client sends, the paths that the peer gets, and the path at the server behind
     for sent, paths, server in (
             ("/x/../old//a%20b?q=1", ["/old/a b"], None), ("/plain/%41", ["/plain/A"], "/plain/%41"),
@@ -1544,14 +1551,32 @@ def the_path_is_the_one_that_led_to_the_location():
             ("/leaves/a", ["/leaves/a"], None)):
         check(setup.nginx.request(sent, "head=pass")[0] == 200, sent, "does not pass")
         sessions = setup.peer.finished(sent.replace("%", "%25").replace("=", "%3D"), len(paths))
-        starts = [session[0].fields for session in sessions]
-        check([start["parsed_uri"].replace("%20", " ") for start in starts] == paths, sent, "has the paths", starts)
-        # Only a pass after a session of the same request is a further one, so that the first one counts as a request
-        further = [False] + [True] * (len(paths) - 1)
-        check([start["flags"] == "1" for start in starts] == further and
-              [bool(done(session)[0] & FURTHER) for session in sessions] == further, sent, "has the flags", sessions)
+        # Each start has the paths before it: the one of the client, and those of the sessions, with 3 for one that has passed
+        client = urllib.parse.unquote(re.sub(r"/x/\.\.|\?.*", "", sent)).replace("//", "/")
+        for i, (path, session) in enumerate(zip(paths, sessions)):
+            earlier = [f"3:{path}" for path in paths[:i]]
+            if paths[0] != client:
+                earlier.insert(0, f"0:{client}")
+            start = session[0]
+            got = urllib.parse.unquote(start.fields["parsed_uri"]), start.earlier
+            check(got == (path, earlier), sent, "has the paths", got, "in the session", i)
+            # Only a pass after a session of the same request is a further one, so that the first one counts as a request
+            check(start.fields["flags"] == str(int(i > 0)) and bool(done(session)[0] & FURTHER) == (i > 0), sent, "has the flags", start)
         if server is not None:
             until(10, f"the server has {server}", lambda: behind_saw(server))
+    # Only the last pass has the status that the client gets
+    check(setup.nginx.request("/refused/a", "head=pass")[0] == 401, "the status of a login")
+    check([done(session)[2] for session in setup.peer.finished("/refused/a", 2)] == [0, 401], "the statuses are wrong")
+    setup.finish()
+    setup.remove()
+    # An older agent gets the path of the client, as it always did
+    setup = Setup(redirects(), mode="no-paths")
+    for sent in "/try/a", "/last/a", "/refused/a":
+        setup.nginx.request(sent, "head=pass")
+        for session in setup.peer.finished(sent, 1 if sent == "/last/a" else 2):
+            check(session[0].fields["parsed_uri"] == sent and not session[0].earlier, sent, "has the start", session[0])
+    check([done(session)[2] for session in setup.peer.finished("/refused/a", 2)] == [401, 401], "the statuses are wrong")
+    check(len(setup.peer.began()) == 2, "the greetings are", len(setup.peer.began()))
     setup.finish()
 
 def a_slow_agent_does_not_meet_the_time_of_the_client():

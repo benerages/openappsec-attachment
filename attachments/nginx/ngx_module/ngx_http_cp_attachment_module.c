@@ -811,6 +811,9 @@ ngx_cp_attachment_init(ngx_conf_t *conf)
 
     if (main_conf->uses_rust) {
         // nginx calls the handler that was added last first
+        handler = ngx_array_push(&http_core_main_conf->phases[NGX_HTTP_SERVER_REWRITE_PHASE].handlers);
+        if (handler == NULL) return NGX_ERROR;
+        *handler = ngx_cp_decider_keep_path;
         handler = ngx_array_push(&http_core_main_conf->phases[NGX_HTTP_REWRITE_PHASE].handlers);
         if (handler == NULL) return NGX_ERROR;
         *handler = ngx_cp_decider_keep_path;
