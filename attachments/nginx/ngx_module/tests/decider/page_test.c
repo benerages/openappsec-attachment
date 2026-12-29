@@ -113,6 +113,9 @@ the_page_has_its_parts(void)
     CHECK(times(&german, "<a href=\"/\">Zur Startseite</a>") == 1);
     CHECK(times(&english, "<meta charset=\"utf-8\">") == 1);
     CHECK(times(&english, "<meta name=\"robots\" content=\"noindex\">") == 1);
+    // The mark is part of the page, so that nothing has to be loaded
+    CHECK(times(&english, "<main><svg viewBox=\"0 0 64 64\" aria-hidden=\"true\">") == 1);
+    CHECK(times(&english, "class=\"bar\"") == 0);
     CHECK(times(&english, "@media(prefers-color-scheme:dark){:root{--bg:#12263a") == 1);
     CHECK(english.length < 4096 && german.length < 4096);
     for (i = 0; i < COUNT(never); i++) CHECK(times(&english, never[i]) == 0 && times(&german, never[i]) == 0);
