@@ -403,6 +403,37 @@ def ask_again(s, path, peer):
     s.sendall(f"GET {path} HTTP/1.1\r\nHost: a.example.com\r\nX-Peer: {peer}\r\n\r\n".encode())
     return read_answer(s)
 
+def frame(kind, flags, content, stream=1):
+    """A frame of HTTP/2"""
+    return len(content).to_bytes(3, "big") + bytes([kind, flags]) + stream.to_bytes(4, "big") + content
+
+def begin_stream(s, path, peer, body, is_whole):
+    """A connection of HTTP/2 with one request, in one piece. The fields of its head are not compressed"""
+    fields = (":method", "POST"), (":scheme", "http"), (":authority", "a.example.com"), (":path", path), ("x-peer", peer)
+    head = b"".join(b"\x10" + b"".join(bytes([len(text)]) + text.encode() for text in field) for field in fields)
+    pieces = [body[at:at + 16384] for at in range(0, len(body), 16384)]
+    pieces = [frame(0, int(is_whole and i == len(pieces)), piece) for i, piece in enumerate(pieces, 1)]
+    s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, b"", 0) + frame(1, 4, head) + b"".join(pieces))
+
+def read_stream(s, is_whole):
+    """The status of the answer in a stream, and the number with that nginx ends the stream if the client has not"""
+    data, status = b"", None
+    while True:
+        while len(data) < 9 or len(data) < 9 + int.from_bytes(data[:3], "big"):
+            part = s.recv(65536)
+            check(part, "the connection was closed after the status", status)
+            data += part
+        length, kind, flags = int.from_bytes(data[:3], "big"), data[3], data[4]
+        content, data = data[9:9 + length], data[9 + length:]
+        if kind == 1:
+            # The status is the first field. nginx takes 200 from the table, and writes others with three digits
+            digits = re.search(rb"\x48\x03(\d{3})", content)
+            status = int(digits[1]) if digits else 200 if b"\x88" in content[:4] else None
+        if kind == 3:
+            return status, int.from_bytes(content, "big")
+        if is_whole and kind in (0, 1) and flags & 1:
+            return status, None
+
 def split_answer(data):
     head, separator, content = data.partition(b"\r\n\r\n")
     check(separator, "there is no answer:", data)
@@ -1191,6 +1222,30 @@ def the_end_of_a_stream_can_come_on_its_own():
                       "the request is complete before its verdict")
     setup.finish_with(**({"passed": count // 2, "blocked": count // 2} if count else {}))
 
+def a_small_body_without_a_length_is_examined():
+    setup = Setup(bodies())
+    count = 0
+    for protocol in set(PROTOCOLS) & {"2", "3"}:
+        for mode in "on", "off":
+            for text, status in ("right", 200), ("wrong", 403):
+                path = f"/{mode}/small/{protocol}/{mode}/{text}"
+                got = setup.nginx.curl(protocol, path, GO + "find=wrong", "-H", "Content-Length:", "-d", text)[0]
+                session, = setup.peer.finished(path)
+                names = [name.lower() for m in session if m.kind == HEADERS for name, _ in m.headers]
+                check("content-length" not in names and session[0].fields["flags"] == "2", path, "begins with", session[:2])
+                check(got == status and body_of(session)[0] == 5, path, "gives", got, "and the peer got", body_of(session))
+                count += 1
+                if protocol == "2":
+                    # The end is a mark of the only frame, and everything comes in one piece
+                    path += "/frame"
+                    with setup.nginx.connect(10) as s:
+                        begin_stream(s, path, GO + "find=wrong", text.encode(), True)
+                        got = read_stream(s, True)[0]
+                    session, = setup.peer.finished(path)
+                    check(got == status and body_of(session)[0] == 5, path, "gives", got, "and the peer got", body_of(session))
+                    count += 1
+    setup.finish_with(**({"passed": count // 2, "blocked": count // 2} if count else {}))
+
 def a_field_after_a_file_is_examined():
     setup = Setup(bodies())
     for protocol in PROTOCOLS:
@@ -1779,7 +1834,8 @@ CASES = [
     an_answer_that_is_not_valid_ends_the_connection, many_verdicts_at_once, a_chatty_agent_leaves_time_for_others,
     an_old_agent_is_logged_once, an_older_agent_gets_the_whole_body,
     rust_sites_need_no_cpp_agent, without_the_engine_nothing_is_opened, the_numbers_add_up,
-    a_body_waits_for_its_verdict, a_body_waits_for_room, the_end_of_a_stream_can_come_on_its_own, a_field_after_a_file_is_examined,
+    a_body_waits_for_its_verdict, a_body_waits_for_room, the_end_of_a_stream_can_come_on_its_own,
+    a_small_body_without_a_length_is_examined, a_field_after_a_file_is_examined,
     only_cleared_bytes_go_on, a_blocked_body_ends_the_connection_to_the_server,
     a_block_after_the_answer_of_the_server_sends_no_second_header, the_next_request_is_read_from_its_start,
     an_early_pass_sends_nothing_more, an_early_answer_of_the_server_passes, streams_are_not_held_back,
