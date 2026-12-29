@@ -77,6 +77,7 @@ typedef struct {
     unsigned queued:1; ///< In one of the queues.
     unsigned no_room:1; ///< It has found the ring full.
     unsigned went_on:1; ///< oas-agent has said "go on".
+    unsigned heard_of_room:1; ///< It has said how much room there is, also if nothing has changed.
     unsigned ended:1; ///< The end is in the ring.
     unsigned waits:1; ///< The access phase waits for a verdict.
     unsigned decided:1; ///< This pass goes on, and the access phase calls the handler once more.

@@ -208,6 +208,7 @@ take_verdict(uint32_t session, const DeciderVerdict *verdict)
     if (verdict->step == DECIDER_STEP_ROOM) {
         if (!d->went_on || verdict->cleared < d->room) return 0;
         d->room = verdict->cleared;
+        d->heard_of_room = 1;
         // It also comes while the request waits for a place, so that its time begins again
         if (d->timer.timer_set) ngx_cp_decider_start_timer(d);
         ngx_cp_decider_queue_body(d);
@@ -848,7 +849,7 @@ ngx_cp_decider_fini_worker(void)
 
 // ---------------------------------------------------------------- requests
 
-/// @brief The time for a step is over. A verdict that is there already still counts.
+/// @brief The time for a step is over. What is there already still counts, also if it only says that the request waits.
 static void
 handle_step_timer(ngx_event_t *event)
 {
@@ -856,9 +857,10 @@ handle_step_timer(ngx_event_t *event)
     State state = d->state;
     uint64_t cleared = d->cleared;
 
+    d->heard_of_room = 0;
     ngx_cp_decider_read_now();
     if (ngx_cp_decider_is_final(d)) return;
-    if (d->state != state || d->cleared != cleared) {
+    if (d->state != state || d->cleared != cleared || d->heard_of_room) {
         // The next step has begun
         if (d->queued || d->state == STATE_END || ngx_cp_decider_body_is_full(d)) ngx_cp_decider_start_timer(d);
         return;

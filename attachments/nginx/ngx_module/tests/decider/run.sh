@@ -1667,6 +1667,26 @@ def an_answered_connection_ends_in_time():
         until(4, "nginx closes the connection", lambda: len(descriptors(setup.nginx)) <= before)
     setup.finish_with(passed=1)
 
+def room_that_has_come_counts_before_the_time():
+    setup = Setup(bodies(timeout="1s"))
+    body = Body(size=100000)
+    # Either there is room now, or the peer says once more that the request waits
+    for name, peer in ("room", "room=20000; room-after=700"), ("wait", "room=20000; room-after=2500; tell=300"):
+        for mode in "on", "off":
+            path = f"/comes/{name}/{mode}"
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                answer = pool.submit(setup.nginx.upload, "1", f"/{mode}{path}", GO + peer, body)
+                until(5, "it waits", lambda: any(body_of(session)[0] == 20000 for session in setup.peer.sessions(path)))
+                time.sleep(0.4)
+                # The time is over when the worker goes on, and nginx looks at the times first then
+                with Stopped(setup.nginx):
+                    time.sleep(1.2)
+                check(answer.result()[0] == 200, "the status is", answer.result())
+            session, = setup.peer.finished(path)
+            check(body_of(session) == (body.length, body.crc()) and done(session) == (ENDED, 1, 200),
+                  path, "has", body_of(session), done(session))
+    setup.finish_with(passed=4)
+
 def the_ring_is_full_for_a_while():
     # The three pauses can come one after the other, so together they take 3 s
     setup = Setup(bodies(timeout="10s"))
@@ -1902,7 +1922,8 @@ CASES = [
     a_refused_login_reads_no_body, a_named_location_gets_the_body_again,
     a_later_part_of_an_earlier_body_does_not_go_on, the_path_is_the_one_that_led_to_the_location,
     a_slow_agent_does_not_meet_the_time_of_the_client, a_client_that_stops_meets_its_time,
-    an_answer_does_not_wait_for_the_client, an_answered_connection_ends_in_time, the_ring_is_full_for_a_while,
+    an_answer_does_not_wait_for_the_client, an_answered_connection_ends_in_time, room_that_has_come_counts_before_the_time,
+    the_ring_is_full_for_a_while,
     a_slow_server_does_not_fill_the_memory, many_uploads_do_not_fill_the_memory, memory_goes_back_during_an_upload,
     a_block_stays_until_it_is_sent, the_agent_goes_in_the_middle_of_a_body, uploads_arrive_unchanged,
 ]
