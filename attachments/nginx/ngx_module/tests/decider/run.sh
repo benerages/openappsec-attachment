@@ -1804,6 +1804,23 @@ def memory_goes_back_during_an_upload():
     check(behind_got("/held") == [(body.length, 1, body.crc())], "the server got", behind_got("/held"))
     setup.finish_with(passed=2)
 
+def memory_goes_back_after_an_early_pass():
+    setup = Setup(bodies(timeout="20s"))
+    check(setup.nginx.upload("1", "/off/warm", GO, Body(size=1000000))[0] == 200, "the first one")
+    before = memory_of(setup.nginx)
+    # The verdict comes when so much is held here, and the client goes on slowly
+    body = Body(size=10 << 20, end=b"a" * 100000)
+    with setup.nginx.connect(60) as s:
+        begin_upload(s, "/off/steps/early", GO + f"clear=1000; early=pass; at={body.size}", body.length, b"".join(body.middle()))
+        until(20, "the server has what was held", lambda: body.size in parts_at_server("/steps/early"))
+        most = memory_of(setup.nginx, "VmHWM") - before
+        check(most > 8 * 1024, "nginx has held only", most, "KiB")
+        until(10, "the memory is free again", lambda: memory_of(setup.nginx) - before < 6 * 1024)
+        s.sendall(body.end)
+        check(read_answer(s)[0] == 200, "the status")
+    check(behind_got("/steps/early") == [(body.length, 1, body.crc())], "the server got", behind_got("/steps/early"))
+    setup.finish_with(passed=2)
+
 class Words(Body):
     """A body whose words of 8 bytes say which request they belong to and where they are, for frames.c"""
     def __init__(self, number, size):
@@ -1950,7 +1967,7 @@ CASES = [
     an_answer_does_not_wait_for_the_client, an_answered_connection_ends_in_time, room_that_has_come_counts_before_the_time,
     the_ring_is_full_for_a_while,
     a_slow_server_does_not_fill_the_memory, many_uploads_do_not_fill_the_memory, memory_goes_back_during_an_upload,
-    a_block_stays_until_it_is_sent, the_agent_goes_in_the_middle_of_a_body, uploads_arrive_unchanged,
+    memory_goes_back_after_an_early_pass, a_block_stays_until_it_is_sent, the_agent_goes_in_the_middle_of_a_body, uploads_arrive_unchanged,
 ]
 # These need much memory or much time, so they only run by their names
 ON_REQUEST = [large_uploads_arrive_unchanged, measure_uploads]
