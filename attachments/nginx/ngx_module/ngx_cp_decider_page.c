@@ -20,13 +20,14 @@ static const char template[] =
     "@media(prefers-color-scheme:dark){:root{--bg:#12263a;--fg:#eaf3f3;--a:#6fd0c8;--b:#f0b94d}}\n"
     "*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-content:center;padding:30px 24px;"
     "background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}\n"
-    "main{max-width:34rem}.bar{width:56px;height:7px;margin-bottom:20px;"
-    "background:linear-gradient(90deg,var(--a) 0 62%,transparent 62% 76%,var(--b) 76%)}\n"
+    "main{max-width:34rem}svg{display:block;width:48px;height:48px;margin-bottom:20px;fill:var(--a)}circle{fill:var(--b)}\n"
     "h1{font-size:23px;line-height:1.25;margin:0 0 10px;overflow-wrap:anywhere}"
     "p{margin:0 0 18px;white-space:pre-line;overflow-wrap:anywhere}\n"
     "dl{margin:0 0 18px;font-size:14px}dd{margin:0 0 8px;font-weight:600;overflow-wrap:anywhere}"
     "a{color:var(--a);text-underline-offset:3px}\n"
-    "</style></head><body><main><div class=\"bar\"></div><h1>{title}</h1><p>{text}</p>"
+    "</style></head><body><main><svg viewBox=\"0 0 64 64\" aria-hidden=\"true\">"
+    "<path d=\"M6 58V32a26 26 0 0 1 52 0v26H44V33a12 12 0 0 0-24 0v25Z\"/><circle cx=\"32\" cy=\"50\" r=\"6\"/></svg>"
+    "<h1>{title}</h1><p>{text}</p>"
     "<dl><dt>{reference}</dt><dd>{id}</dd><dt>{time}</dt><dd>{now}</dd></dl><a href=\"/\">{home}</a></main></body></html>";
 
 typedef enum { LANG, TITLE, TEXT, REFERENCE, ID, TIME, NOW, HOME, NAMES } Name;
