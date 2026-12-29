@@ -23,8 +23,9 @@
 /// cleared at once. early=pass|block with at=N decides after N bytes; find=TEXT blocks if the text is anywhere in the
 /// body; room=N says after the head that there is room for so many bytes, and room-after=MS after that time that there is
 /// room for everything, which it otherwise says at once; tell=MS says again and again that the request waits;
-/// later=MS waits before the verdict at the end; rest=MS with at=N does not read for so long after N bytes, but
-/// shows that it is there; leave=N ends the connection after N bytes; sum=0 makes no checksum, for measurements.
+/// later=MS waits before the verdict at the end, and before the one of early; rest=MS with at=N does not read for so long
+/// after N bytes, but shows that it is there; leave=N ends the connection after N bytes; sum=0 makes no checksum, for
+/// measurements.
 ///
 /// Writes one line to stdout for each message, also for its own ones (kind 9001): milliseconds, number of the
 /// connection, session, kind in hexadecimal, fields as name=value. Lines about the connections go to stderr. On SOCKET2
@@ -534,7 +535,7 @@ take_piece(Session *session, const unsigned char *bytes, size_t length)
     }
     if (option_number(session, "early", -1) != -1 && !session->is_early && session->body >= (uint64_t)at) {
         session->is_early = 1;
-        session->due[1] = now();
+        session->due[1] = now() + option_number(session, "later", 0);
         is_due = 1;
     }
     if (option_number(session, "rest", 0) > 0 && !session->has_rested && session->body >= (uint64_t)at) {

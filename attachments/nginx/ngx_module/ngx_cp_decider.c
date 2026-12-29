@@ -874,6 +874,25 @@ handle_step_timer(ngx_event_t *event)
     if (peer.state == PEER_READY && peer.messages == d->messages) end_connection("oas-agent does not answer");
 }
 
+static void
+send_answer(ngx_http_request_t *r, Decision *d);
+
+/// @brief Checks if nginx waits for its connection to the server behind before it reads more of the body.
+static ngx_flag_t
+is_connecting(const ngx_http_request_t *r)
+{
+    return r->reading_body && r->upstream != NULL && r->upstream->cleanup != NULL && !r->upstream->request_sent;
+}
+
+/// @brief Ends the attempt to connect to the server behind. The request is still there after it.
+static void
+end_connecting(ngx_http_request_t *r)
+{
+    // nginx takes one away, as at the end of the request
+    r->main->count++;
+    (*r->upstream->cleanup)(r);
+}
+
 /// @brief Goes on with a request after its decision, as nginx does it after an event of the client.
 static void
 handle_wake(ngx_event_t *event)
@@ -885,7 +904,14 @@ handle_wake(ngx_event_t *event)
     // An event of the client can have been faster. A pass after the answer waits as well, but it reads no body.
     if (!d->waits && (!ngx_cp_decider_body_waits(d) || r->done)) return;
     ngx_http_set_log_request(c->log, r);
-    if (d->waits) r->write_event_handler(r); else r->read_event_handler(r);
+    if (d->waits) {
+        r->write_event_handler(r);
+    } else if (ngx_cp_decider_is_final(d) && !ngx_cp_decider_is_passing(r, d) && is_connecting(r)) {
+        end_connecting(r);
+        send_answer(r, d);
+    } else {
+        r->read_event_handler(r);
+    }
     // The request can be gone here
     ngx_http_run_posted_requests(c);
 }

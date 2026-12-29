@@ -1593,6 +1593,66 @@ def a_client_that_stops_meets_its_time():
             until(5, "the request is in the log", lambda: setup.nginx.statuses("/off" + path) == [408])
     setup.finish_with(aborted=3)
 
+def an_answer_does_not_wait_for_the_client():
+    """The client pauses in its body, and the answer is there at once"""
+    # The name of the second server is never found, because no resolver is there
+    setup = Setup(bodies(http="waf_agent_down block; resolver 127.0.0.1:5353; resolver_timeout 10s;", more=f"""
+        location /both/ {{ {RUST} proxy_request_buffering off; proxy_buffering off; {BEHIND} }}
+        location /far/ {{ {RUST} proxy_request_buffering off; set $far far.example.com; proxy_pass http://$far:8080; }}"""))
+    setup.nginx.start_curl()
+
+    def paused(protocol, mode, kind):
+        path = f"/{mode}/paused/{protocol}/{mode}/{kind}"
+        peer = GO + ("early=block; at=1; later=300; status=406" if kind == "block" else "leave=1")
+        status = 406 if kind == "block" else 503
+        if protocol == "3":
+            url, same = setup.nginx.curl_target(protocol)
+            command = shlex.join(["curl", "-sk", "-m", "20", "-o", "/dev/null", "-w", "%{http_code}", *same,
+                                  "-H", f"X-Peer: {peer}", "-X", "POST", "-T", ".", url + path])
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                got = pool.submit(docker, "exec", setup.nginx.curl_container, "sh", "-c",
+                                  f"{{ head -c 4000 /data/chunk; sleep 4; }} | {command}", fails=True)
+                # curl does not always read while it waits for more to send
+                until(2, "the request is in the log", lambda: setup.nginx.statuses(path) == [status])
+                check(not got.done() and got.result().stdout == str(status), path, "gives", got.result().stdout)
+            return
+        with setup.nginx.connect(10) as s:
+            if protocol == "2":
+                begin_stream(s, path, peer, CHUNK[:4000], False)
+                seconds, got = timed(read_stream, s, False)
+                # 0 says that the stream has ended without an error, and that the rest of the body is not needed
+                check(got == (status, 0) and seconds < 2, path, "gives", got, "after", seconds)
+                return
+            begin_upload(s, path, peer, 200000, CHUNK[:4000])
+            seconds, (got, _, content) = timed(read_answer, s)
+            check(got == status and seconds < 2, path, "gives", got, "after", seconds)
+            # The client can send the rest, and the connection ends without an error
+            s.sendall(CHUNK[4000:200000])
+            s.shutdown(socket.SHUT_WR)
+            left = b"".join(iter(lambda: s.recv(65536), b""))
+            check(content == left == b"", path, "gives more than one answer", content, left)
+
+    for kind in "block", "down":
+        # The end of the connection to the peer is for all requests that wait
+        # Before nginx has reached the server, it gives nothing of a body on with HTTP/2, and otherwise only its first bytes
+        together(paused, [(protocol, mode, kind) for protocol in PROTOCOLS for mode in ("on", "off", "far")
+                          if (protocol, mode) != ("2", "far")])
+        until(10, "it connects again", lambda: setup.nginx.request("/x", "head=block")[0] == 403)
+    # After the header of the server, only the connection can end
+    for peer in "early=block; at=3000; later=300", "leave=3000":
+        with setup.nginx.connect(10) as s:
+            begin_upload(s, "/both/paused", GO + peer, 200000, CHUNK[:2000])
+            data = b""
+            while b"first" not in data:
+                part = s.recv(65536)
+                check(part, "the connection was closed", data)
+                data += part
+            s.sendall(CHUNK[2000:4000])
+            seconds, rest = timed(lambda: b"".join(iter(lambda: s.recv(65536), b"")))
+            check(seconds < 2 and b"HTTP/1.1" not in rest and b"0\r\n\r\n" not in data + rest, peer, "gives", seconds, data, rest)
+        until(10, "it connects again", lambda: setup.nginx.request("/x", "head=block")[0] == 403)
+    setup.finish()
+
 def an_answered_connection_ends_in_time():
     setup = Setup(bodies(http="lingering_timeout 1s;"))
     before = len(descriptors(setup.nginx))
@@ -1842,7 +1902,7 @@ CASES = [
     a_refused_login_reads_no_body, a_named_location_gets_the_body_again,
     a_later_part_of_an_earlier_body_does_not_go_on, the_path_is_the_one_that_led_to_the_location,
     a_slow_agent_does_not_meet_the_time_of_the_client, a_client_that_stops_meets_its_time,
-    an_answered_connection_ends_in_time, the_ring_is_full_for_a_while,
+    an_answer_does_not_wait_for_the_client, an_answered_connection_ends_in_time, the_ring_is_full_for_a_while,
     a_slow_server_does_not_fill_the_memory, many_uploads_do_not_fill_the_memory, memory_goes_back_during_an_upload,
     a_block_stays_until_it_is_sent, the_agent_goes_in_the_middle_of_a_body, uploads_arrive_unchanged,
 ]
