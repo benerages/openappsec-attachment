@@ -1806,6 +1806,8 @@ add_missing_host_header(ngx_http_request_t *request)
     if (request != request->main || request->headers_in.host != NULL) return NGX_OK;
     if (request->host_start == NULL || request->host_end == NULL) return NGX_OK;
     if (request->http_version != NGX_HTTP_VERSION_30) return NGX_OK;
+    // NGINX makes the list of headers after it has read the address, so the page for a wrong address has none.
+    if (request->headers_in.headers.last == NULL) return NGX_OK;
 
     header = ngx_list_push(&request->headers_in.headers);
     if (header == NULL) return NGX_ERROR;
