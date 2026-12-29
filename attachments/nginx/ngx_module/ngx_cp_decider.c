@@ -36,6 +36,7 @@
 #define MAX_DESCRIPTORS 4
 #define ROOM_MSEC 2
 #define MAX_BODY_SEGMENTS 248 ///< Pieces of bodies fill only half of the ring, so heads and ends always find room.
+#define MAX_WAKES 16 ///< So many times it reads bytes that only wake it, before others have their turn.
 #define MAX_PIECES 8 ///< In one turn, so that others have theirs.
 #define COUNTERS_MSEC 5000
 #define FIRST_PAUSE_MSEC 100
@@ -511,17 +512,20 @@ is_nothing_now(void)
 }
 
 /// @brief Reads and drops the bytes that only wake this side.
-/// @returns 0 if the other side has closed the connection.
-static ngx_flag_t
+/// @returns NGX_OK if none is left, NGX_AGAIN if there can be more, NGX_ERROR if the other side has closed the connection.
+static ngx_int_t
 drop_bytes(void)
 {
     unsigned char bytes[512];
-    ssize_t received;
+    ngx_uint_t i;
 
-    do {
-        received = recv(peer.connection->fd, bytes, sizeof(bytes), MSG_DONTWAIT);
-    } while (received > 0 || (received < 0 && errno == EINTR));
-    return received < 0 && errno == EAGAIN;
+    for (i = 0; i < MAX_WAKES; i++) {
+        ssize_t received = recv(peer.connection->fd, bytes, sizeof(bytes), MSG_DONTWAIT);
+
+        if (received < 0 && errno == EAGAIN) return NGX_OK;
+        if (received == 0 || (received < 0 && errno != EINTR)) return NGX_ERROR;
+    }
+    return NGX_AGAIN;
 }
 
 /// @brief Writes the last messages of a worker that ends and that nobody waits for, and gives the connection back.
@@ -650,7 +654,7 @@ handle_agent(ngx_event_t *event)
 {
     ngx_connection_t *c = event->data;
     ngx_uint_t number = peer.number;
-    ngx_flag_t is_open;
+    ngx_int_t dropped;
     ngx_int_t result;
 
     // nginx has set this mark because the worker ends and the connection is idle
@@ -671,14 +675,14 @@ handle_agent(ngx_event_t *event)
         if (result == NGX_OK) begin_connection();
     }
     if (peer.state == PEER_READY) {
-        is_open = drop_bytes();
+        dropped = drop_bytes();
         result = read_verdicts();
         if (result == NGX_ERROR) return;
-        if (!is_open) {
+        if (dropped == NGX_ERROR) {
             end_connection("oas-agent has closed it");
             return;
         }
-        if (result == NGX_AGAIN) {
+        if (result == NGX_AGAIN || dropped == NGX_AGAIN) {
             ngx_post_event(c->read, &ngx_posted_next_events);
         }
     }

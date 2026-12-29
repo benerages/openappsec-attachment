@@ -25,7 +25,7 @@ trap clean EXIT
 trap 'exit 1' INT TERM
 
 cc -std=c11 -Wall -Wextra -Werror -O2 -static "$here/peer.c" "$here/../../ngx_cp_decider_ring.c" \
-  "$here/../../ngx_cp_observer_ring.c" -o "$dir/peer"
+  "$here/../../ngx_cp_observer_ring.c" -o "$dir/peer" -pthread
 cc -std=c11 -Wall -Wextra -Werror -O2 -static "$here/behind.c" -o "$dir/behind" -pthread
 cc -std=c11 -Wall -Wextra -Werror -O2 -static "$here/frames.c" -o "$dir/frames" -pthread
 # It works in nginx with any libc, so it is linked with none
@@ -1020,6 +1020,15 @@ def many_verdicts_at_once():
     check([answer[0] for answer in answers] == [400 + i % 100 for i in range(count)], "a verdict is missing or at the wrong place")
     setup.finish_with(blocked=count)
 
+def a_chatty_agent_leaves_time_for_others():
+    setup = Setup(mode="chatty=6000")
+    for i in range(20):
+        for path, peer, status in (("/ready", None, 200), (f"/chatty/{i}", "head=block", 403)):
+            check(setup.nginx.request(path, peer)[0] == status, path, "has another status")
+    check("the pause begins" not in setup.peer.read(), "the requests had to wait")
+    until(10, "it is silent", lambda: setup.peer.read().count("the pause begins") == 3)
+    setup.finish_with(blocked=20)
+
 def an_old_agent_is_logged_once():
     setup = Setup(mode="old")
     time.sleep(3)
@@ -1726,7 +1735,7 @@ CASES = [
     a_reload_keeps_the_waiting_requests, a_reload_keeps_the_bodies_that_wait_for_room,
     an_old_worker_gives_its_place_back, the_end_of_a_worker_waits_for_the_registration_thread, a_client_that_leaves_frees_everything,
     a_client_can_close_its_sending_side,
-    an_answer_that_is_not_valid_ends_the_connection, many_verdicts_at_once,
+    an_answer_that_is_not_valid_ends_the_connection, many_verdicts_at_once, a_chatty_agent_leaves_time_for_others,
     an_old_agent_is_logged_once, an_older_agent_gets_the_whole_body,
     rust_sites_need_no_cpp_agent, without_the_engine_nothing_is_opened, the_numbers_add_up,
     a_body_waits_for_its_verdict, a_body_waits_for_room, the_end_of_a_stream_can_come_on_its_own, a_field_after_a_file_is_examined,
