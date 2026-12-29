@@ -524,15 +524,15 @@ ngx_cp_decider_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         ngx_cp_decider_prepare_answer(r, d);
         return NGX_HTTP_FORBIDDEN;
     }
+    ngx_chain_update_chains(r->pool, &body->free, &body->busy, &out, OWN_TAG);
+    free_blocks(d);
     if (ngx_cp_decider_is_final(d) && !body->end_seen && body->unread == NULL &&
         (body->mode != BODY_FLOWS || body->passed == body->arrived)) {
-        // Nothing waits here, so from now on nginx does everything alone
+        // Nothing waits here, so from now on nginx does everything alone. The blocks go back when the server has them.
         return ngx_http_next_request_body_filter(r, in);
     }
     // nginx can still change its mind about collecting the body until something of it comes
     if (body->mode == BODY_NONE && in != NULL) body->mode = r->request_body_no_buffering ? BODY_FLOWS : BODY_STORED;
-    ngx_chain_update_chains(r->pool, &body->free, &body->busy, &out, OWN_TAG);
-    free_blocks(d);
     if (take_buffers(r, body, in) != NGX_OK) return NGX_HTTP_INTERNAL_SERVER_ERROR;
 
     if (ngx_cp_decider_is_final(d)) {
