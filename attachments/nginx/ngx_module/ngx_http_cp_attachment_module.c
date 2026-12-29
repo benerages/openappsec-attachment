@@ -808,7 +808,14 @@ ngx_cp_attachment_init(ngx_conf_t *conf)
     // Set handler based on async mode configuration
     write_dbg(DBG_LEVEL_DEBUG, "Setting unified handlers with dynamic async mode support");
     *handler = ngx_http_cp_req_header_handler;
-    
+
+    if (main_conf->uses_rust) {
+        // nginx calls the handler that was added last first
+        handler = ngx_array_push(&http_core_main_conf->phases[NGX_HTTP_REWRITE_PHASE].handlers);
+        if (handler == NULL) return NGX_ERROR;
+        *handler = ngx_cp_decider_keep_path;
+    }
+
     ngx_http_next_request_body_filter = ngx_http_top_request_body_filter;
     ngx_http_top_request_body_filter = ngx_http_cp_req_body_filter;
 

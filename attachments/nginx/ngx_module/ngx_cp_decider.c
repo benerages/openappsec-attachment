@@ -290,7 +290,7 @@ send_head(Decision *d)
     do {
         if (++last_session == 0) last_session = 1;
     } while (find_session(last_session) != NULL);
-    head = (DeciderHead) { &peer.to_agent, NULL, last_session, d->further, d->has_body };
+    head = (DeciderHead) { &peer.to_agent, NULL, &d->path, last_session, d->further, d->has_body };
     if (ngx_cp_decider_write_head(d->request, &head) != OBSERVER_WRITTEN) {
         end_connection("a head does not fit into the ring");
         return NGX_ERROR;
@@ -959,15 +959,59 @@ ngx_cp_decider_release(ngx_http_request_t *r)
     if (d != NULL && d->active) end_pass(d, r->err_status, 1);
 }
 
+/// @brief Marks the path among the cleanups of the request. An internal redirect clears the contexts of the modules, but
+/// not these.
+static void
+handle_path_cleanup(void *data)
+{
+    (void)data;
+}
+
+/// @brief Gives the path that led to the location. Without one, for example if nginx has only an error page for the
+/// request, it is the path that nginx has now.
+static ngx_str_t *
+find_path(ngx_http_request_t *r)
+{
+    ngx_pool_cleanup_t *cleanup;
+
+    for (cleanup = r->pool->cleanup; cleanup != NULL; cleanup = cleanup->next) {
+        if (cleanup->handler == handle_path_cleanup) return cleanup->data;
+    }
+    return r->uri.len != 0 ? &r->uri : &r->unparsed_uri;
+}
+
+ngx_int_t
+ngx_cp_decider_keep_path(ngx_http_request_t *r)
+{
+    const ngx_http_core_loc_conf_t *location = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+    ngx_pool_cleanup_t *cleanup;
+    ngx_str_t *path;
+
+    if (address.sun_family == 0 || r != r->main) return NGX_DECLINED;
+    path = find_path(r);
+    if (path == &r->uri || path == &r->unparsed_uri) {
+        cleanup = ngx_pool_cleanup_add(r->pool, sizeof(ngx_str_t));
+        if (cleanup == NULL) return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        cleanup->handler = handle_path_cleanup;
+        path = cleanup->data;
+    } else if (location->named) {
+        // No path led to a location with a name, so the one before stays
+        return NGX_DECLINED;
+    }
+    *path = r->uri;
+    return NGX_DECLINED;
+}
+
 /// @brief Gives the status for a request with a URI or a header that is too long to be examined, or 0.
 static ngx_uint_t
-check_lengths(const ngx_http_request_t *r)
+check_lengths(const Decision *d)
 {
+    const ngx_http_request_t *r = d->request;
     const ngx_list_part_t *part;
     const ngx_table_elt_t *header;
     ngx_uint_t i;
 
-    if (r->unparsed_uri.len + r->uri.len > MAX_TEXT) return NGX_HTTP_REQUEST_URI_TOO_LARGE;
+    if (r->unparsed_uri.len + d->path.len > MAX_TEXT) return NGX_HTTP_REQUEST_URI_TOO_LARGE;
     for (part = &r->headers_in.headers.part; part != NULL; part = part->next) {
         for (header = part->elts, i = 0; i < part->nelts; i++) {
             if (header[i].key.len + header[i].value.len > MAX_TEXT) return NGX_CP_HTTP_HEADER_TOO_LARGE;
@@ -981,9 +1025,11 @@ static void
 begin_pass(Decision *d)
 {
     ngx_http_request_t *r = d->request;
-    ngx_uint_t status = check_lengths(r);
+    ngx_uint_t status;
     DeciderHead count;
 
+    d->path = *find_path(r);
+    status = check_lengths(d);
     d->state = STATE_CONNECTING;
     d->segments = 0;
     d->sent = d->cleared = 0;
@@ -997,7 +1043,7 @@ begin_pass(Decision *d)
     if (peer.connection != NULL) peer.connection->idle = 0;
 
     // The headers are not too long here, so only the start can be
-    count = (DeciderHead) { NULL, &d->segments, 0, d->further, d->has_body };
+    count = (DeciderHead) { NULL, &d->segments, &d->path, 0, d->further, d->has_body };
     if (status == 0 && ngx_cp_decider_write_head(r, &count) != OBSERVER_WRITTEN) status = NGX_HTTP_REQUEST_URI_TOO_LARGE;
     if (status == 0 && d->segments > MAX_HEAD_SEGMENTS) status = NGX_CP_HTTP_HEADER_TOO_LARGE;
     if (status != 0) {

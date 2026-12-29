@@ -15,6 +15,7 @@
 typedef struct {
     ObserverRing *ring; ///< NULL to write nothing and only count.
     ngx_uint_t *segments; ///< The segments of the messages are added here, if ring is NULL.
+    const ngx_str_t *path; ///< The path whose policy holds. Only for a head.
     uint32_t session;
     ngx_flag_t further; ///< A pass after an internal redirect.
     ngx_flag_t has_body;

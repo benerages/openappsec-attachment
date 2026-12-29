@@ -64,6 +64,7 @@ typedef struct {
     ngx_event_t still; ///< Stops the time of the client when the whole body is there.
     ngx_event_t timer;
     ngx_http_request_t *request;
+    ngx_str_t path; ///< The path of this pass.
     State state;
     uint32_t session; ///< The number of the session, once it is listed.
     ngx_uint_t segments; ///< What the head takes in the ring.

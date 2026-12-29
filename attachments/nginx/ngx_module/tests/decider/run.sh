@@ -186,6 +186,7 @@ def done(session):
 # ---------------------------------------------------------------- nginx
 
 RUST = "waf_engine rust; waf_tag lab;"
+OFF = "cp-nano-nginx-attachment off;"
 BEHIND = "proxy_pass http://behind:8080;"
 
 def configuration(http="", server="", location=RUST, more="", timeout="3s", workers=1, connections=512):
@@ -1448,15 +1449,51 @@ def a_later_part_of_an_earlier_body_does_not_go_on():
     if "3" not in PROTOCOLS:
         setup.finish() # nginx waits long for a client of HTTP/3 that has left
 
-def the_path_is_the_one_of_the_client():
-    setup = Setup(configuration(more=f"""
-        location /old/ {{ {RUST} rewrite ^ /new break; {BEHIND} }}
-        location /moved/ {{ rewrite ^ /old/x last; }}"""))
-    for raw, path in (("/x/../old//a%20b?q=1", "/old/a%20b"), ("/moved/%41", "/moved/A"), ("/plain/%41", "/plain/A")):
-        check(setup.nginx.request(raw, "head=pass")[0] == 200, "it does not pass")
-        session, = setup.peer.finished(raw.split("?")[0].replace("%", "%25"))
-        check(session[0].fields["parsed_uri"] == path, "the path is", session[0].fields["parsed_uri"])
-    setup.finish_with(passed=3)
+def the_path_is_the_one_that_led_to_the_location():
+    nowhere = "proxy_pass http://127.0.0.1:1;"
+    setup = Setup(configuration(server="rewrite ^/server/(.*) /new/$1; rewrite ^/server-break/(.*) /new/$1 break;", more=f"""
+        location /new/ {{ {RUST} {BEHIND} }}
+        location /break/ {{ {RUST} rewrite ^ /inside break; {BEHIND} }}
+        location /last/ {{ {RUST} rewrite ^/last/(.*) /new/$1 last; }}
+        location /plain-last/ {{ rewrite ^/plain-last/(.*) /last/$1 last; }}
+        location /try/ {{ {RUST} try_files /none /new/tried?$args; }}
+        location /files/ {{ {RUST} alias /etc/nginx/; index nginx.conf; }}
+        location /page/ {{ {RUST} {nowhere} error_page 502 = /new/page; }}
+        location /accel/ {{ {RUST} proxy_pass http://127.0.0.1/inner/; }}
+        location /inner/ {{ {OFF} add_header X-Accel-Redirect /new/accel; return 200; }}
+        location /named/ {{ {RUST} try_files /none @named; }}
+        location /break-named/ {{ {RUST} rewrite ^ /inside break; {nowhere} error_page 502 = @named; }}
+        location /off-break-named/ {{ {OFF} rewrite ^ /inside break; {nowhere} error_page 502 = @named; }}
+        location @named {{ {RUST} rewrite ^ /inside break; {BEHIND} }}
+        location /many/ {{ {RUST} try_files /none /page/many; }}
+        location /away/ {{ {RUST} try_files /none /off/new; }}
+        location /off/ {{ {OFF} try_files /none /new$uri; }}
+        location /off/named/ {{ {OFF} try_files /none @named; }}
+        location /off/last/ {{ {OFF} rewrite ^ /new/last last; }}
+        location /leaves/ {{ {RUST} try_files /none /ready; }}"""))
+    # What the client sends, the paths that the peer gets, and the path at the server behind
+    for sent, paths, server in (
+            ("/x/../old//a%20b?q=1", ["/old/a b"], None), ("/plain/%41", ["/plain/A"], "/plain/%41"),
+            ("/break/%41?q=1", ["/break/A"], "/inside?q=1"),
+            ("/last/%41?q=1", ["/new/A"], "/new/A?q=1"), ("/plain-last/a", ["/new/a"], "/new/a"),
+            ("/server/a", ["/new/a"], "/new/a"), ("/server-break/a", ["/new/a"], "/new/a"),
+            ("/try/a?q=1", ["/try/a", "/new/tried"], "/new/tried?q=1"),
+            ("/files/", ["/files/", "/files/nginx.conf"], None),
+            ("/page/a", ["/page/a", "/new/page"], "/new/page"), ("/accel/a", ["/accel/a", "/new/accel"], "/new/accel"),
+            ("/named/a?q=2", ["/named/a", "/named/a"], "/inside?q=2"),
+            ("/break-named/a?q=3", ["/break-named/a", "/break-named/a"], "/inside?q=3"),
+            ("/off-break-named/a?q=4", ["/off-break-named/a"], "/inside?q=4"),
+            ("/many/a?q=5", ["/many/a", "/page/many", "/new/page"], "/new/page"),
+            ("/away/a", ["/away/a", "/new/off/new"], "/new/off/new"), ("/off/a", ["/new/off/a"], "/new/off/a"),
+            ("/off/named/a?q=6", ["/off/named/a"], "/inside?q=6"), ("/off/last/a", ["/new/last"], "/new/last"),
+            ("/leaves/a", ["/leaves/a"], None)):
+        check(setup.nginx.request(sent, "head=pass")[0] == 200, sent, "does not pass")
+        sessions = setup.peer.finished(sent.replace("%", "%25").replace("=", "%3D"), len(paths))
+        starts = [session[0].fields for session in sessions]
+        check([start["parsed_uri"].replace("%20", " ") for start in starts] == paths, sent, "has the paths", starts)
+        if server is not None:
+            until(10, f"the server has {server}", lambda: behind_saw(server))
+    setup.finish()
 
 def a_slow_agent_does_not_meet_the_time_of_the_client():
     setup = Setup(bodies(http="client_body_timeout 1s;"))
@@ -1743,7 +1780,7 @@ CASES = [
     a_block_after_the_answer_of_the_server_sends_no_second_header, the_next_request_is_read_from_its_start,
     an_early_pass_sends_nothing_more, an_early_answer_of_the_server_passes, streams_are_not_held_back,
     a_refused_login_reads_no_body, a_named_location_gets_the_body_again,
-    a_later_part_of_an_earlier_body_does_not_go_on, the_path_is_the_one_of_the_client,
+    a_later_part_of_an_earlier_body_does_not_go_on, the_path_is_the_one_that_led_to_the_location,
     a_slow_agent_does_not_meet_the_time_of_the_client, a_client_that_stops_meets_its_time,
     an_answered_connection_ends_in_time, the_ring_is_full_for_a_while,
     a_slow_server_does_not_fill_the_memory, many_uploads_do_not_fill_the_memory, memory_goes_back_during_an_upload,
